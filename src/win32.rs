@@ -553,3 +553,15 @@ unsafe fn extract_bgra_from_icon_info(icon_info: &ICONINFO) -> Option<(u32, u32,
 
 #[allow(dead_code)]
 pub fn _pwstr_helper(_p: PWSTR) {}
+
+/// Opens a URL in the default Windows browser safely on a background thread.
+pub fn open_url(url: &str) {
+    let url_owned = url.to_string();
+    std::thread::spawn(move || {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", &url_owned])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    });
+}

@@ -4,6 +4,8 @@ pub mod charts;
 pub mod desktop_widget;
 pub mod installer_view;
 pub mod optimizer_view;
+pub mod scripts_view;
+pub mod settings_view;
 pub mod widgets_view;
 
 use gpui::{App, Hsla, hsla, px};

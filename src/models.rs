@@ -9,7 +9,9 @@ pub enum ActiveTab {
     Installer,
     MetricsAndRam,
     AdvancedOptimizer,
+    ScriptGenerator,
     Widgets,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +305,162 @@ impl Default for WidgetConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiProviderKind {
+    Gemini,
+    OpenAI,
+    Claude,
+}
+
+impl AiProviderKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Gemini => "Google Gemini",
+            Self::OpenAI => "ChatGPT (OpenAI)",
+            Self::Claude => "Claude (Anthropic)",
+        }
+    }
+
+    pub fn default_model(&self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini-4-hydrogen",
+            Self::OpenAI => "gpt-5.4-mini",
+            Self::Claude => "claude-haiku-5-5",
+        }
+    }
+
+    pub fn fallback_models(&self) -> Vec<String> {
+        match self {
+            Self::Gemini => vec![
+                "gemini-4-hydrogen".into(),
+                "gemini-3.1-flash-lite".into(),
+                "gemini-2.5-flash".into(),
+                "gemini-2.5-flash-lite".into(),
+                "gemini-flash-latest".into(),
+            ],
+            Self::OpenAI => vec![
+                "gpt-5.4-mini".into(),
+                "gpt-5.4-nano".into(),
+                "gpt-5-mini".into(),
+                "gpt-5-nano".into(),
+            ],
+            Self::Claude => vec![
+                "claude-haiku-5-5".into(),
+                "claude-sonnet-5-5".into(),
+                "claude-opus-5-5".into(),
+                "claude-fable-5-2".into(),
+            ],
+        }
+    }
+
+    pub fn api_key_url(&self) -> &'static str {
+        match self {
+            Self::Gemini => "https://aistudio.google.com/apikey",
+            Self::OpenAI => "https://platform.openai.com/api-keys",
+            Self::Claude => "https://console.anthropic.com/settings/keys",
+        }
+    }
+
+    pub fn guide_steps(&self) -> &'static str {
+        match self {
+            Self::Gemini => "1. Abre Google AI Studio e inicia sesión.\n2. Haz clic en 'Create API key'.\n3. Copia la clave (AIza...) y pégala aquí. Tiene nivel gratuito.",
+            Self::OpenAI => "1. Entra a OpenAI Platform -> API Keys.\n2. Crea una nueva Secret Key (sk-...).\n3. Asegúrate de tener saldo o créditos activos.",
+            Self::Claude => "1. Entra a Anthropic Console -> API Keys.\n2. Haz clic en 'Create Key' (sk-ant-...).\n3. Copia la clave y pégala aquí.",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiProviderConfig {
+    pub kind: AiProviderKind,
+    pub enabled: bool,
+    pub api_key: String,
+    #[serde(default)]
+    pub extra_api_keys: Vec<String>,
+    pub selected_model: String,
+    pub available_models: Vec<String>,
+}
+
+impl AiProviderConfig {
+    pub fn new(kind: AiProviderKind) -> Self {
+        Self {
+            kind,
+            enabled: true,
+            api_key: String::new(),
+            extra_api_keys: Vec::new(),
+            selected_model: kind.default_model().to_string(),
+            available_models: kind.fallback_models(),
+        }
+    }
+
+    pub fn all_api_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        let primary = self.api_key.trim();
+        if !primary.is_empty() {
+            keys.push(primary.to_string());
+        }
+        for k in &self.extra_api_keys {
+            let t = k.trim();
+            if !t.is_empty() && !keys.iter().any(|existing| existing == t) {
+                keys.push(t.to_string());
+            }
+        }
+        keys
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AiSettings {
+    pub providers: Vec<AiProviderConfig>,
+    pub enable_failover: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            providers: vec![
+                AiProviderConfig::new(AiProviderKind::Gemini),
+                AiProviderConfig::new(AiProviderKind::OpenAI),
+                AiProviderConfig::new(AiProviderKind::Claude),
+            ],
+            enable_failover: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptLanguage {
+    PowerShell,
+    Batch,
+}
+
+impl ScriptLanguage {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PowerShell => "PowerShell (.ps1)",
+            Self::Batch => "Batch / CMD (.bat)",
+        }
+    }
+
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::PowerShell => "ps1",
+            Self::Batch => "bat",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedScript {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub language: ScriptLanguage,
+    pub code: String,
+    pub provider: String,
+    pub model: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct AppConfig {
     pub dark_mode: bool,
@@ -311,6 +469,10 @@ pub struct AppConfig {
     pub installer: InstallerSettings,
     pub questionnaire: QuestionnaireAnswers,
     pub widget: WidgetConfig,
+    #[serde(default)]
+    pub ai: AiSettings,
+    #[serde(default)]
+    pub saved_scripts: Vec<SavedScript>,
 }
 
 impl AppConfig {

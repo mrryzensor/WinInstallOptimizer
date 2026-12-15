@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
+mod ai;
 mod icons;
 mod installer;
 mod metrics;
 mod models;
 mod optimizer;
+mod scripts;
 mod ui;
 mod win32;
 

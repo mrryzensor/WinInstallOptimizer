@@ -1,10 +1,12 @@
+use crate::ai::{self, AiStreamEvent};
 use crate::icons::AppIcon;
 use crate::installer::{self, InstallerEvent, QueueControl, ScanEvent};
 use crate::models::{
     ActiveTab, AppConfig, InstallerItem, InstallerStatus, OptimizationAction, RamCleanResult,
-    SystemSnapshot, SystemTelemetry,
+    SavedScript, ScriptLanguage, SystemSnapshot, SystemTelemetry,
 };
 use crate::optimizer;
+use crate::scripts::{self, ScriptRunEvent};
 use crate::ui::advanced_optimizer_view::render_advanced_optimizer_view;
 use crate::ui::charts::minimalist_area_chart;
 use crate::ui::desktop_widget::{
@@ -12,6 +14,8 @@ use crate::ui::desktop_widget::{
 };
 use crate::ui::installer_view::render_installer_view;
 use crate::ui::optimizer_view::render_metrics_and_ram_view;
+use crate::ui::scripts_view::render_script_generator_view;
+use crate::ui::settings_view::render_settings_view;
 use crate::ui::widgets_view::render_widgets_view;
 use crate::ui::{
     Palette, apply_futuristic_theme, cyber_btn_emerald, cyber_btn_glass, cyber_btn_primary,
@@ -35,6 +39,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
+pub struct AttachedScriptImage {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub gpui_image: std::sync::Arc<gpui::Image>,
+}
+
 pub struct WinOptApp {
     pub config: AppConfig,
     pub active_tab: ActiveTab,
@@ -44,6 +56,9 @@ pub struct WinOptApp {
     pub installers: Vec<InstallerItem>,
     pub visible_installer_limit: usize,
     pub installer_scroll_handle: ScrollHandle,
+    pub examples_scroll_handle: ScrollHandle,
+    pub script_attached_image: Option<AttachedScriptImage>,
+    pub script_image_preview_open: bool,
     pub is_scanning: bool,
     pub scan_rx: Option<Receiver<ScanEvent>>,
     pub scan_prev_selection: HashMap<String, (bool, usize)>,
@@ -61,6 +76,21 @@ pub struct WinOptApp {
     pub is_applying_opt: bool,
     pub widget_window: Option<WindowHandle<DesktopWidgetView>>,
     pub widget_bridge: Arc<RwLock<WidgetBridge>>,
+    pub script_language: ScriptLanguage,
+    pub script_prompt_input: Entity<InputState>,
+    pub script_search_input: Entity<InputState>,
+    pub script_code_input: Entity<InputState>,
+    pub is_generating_script: bool,
+    pub ai_stream_rx: Option<Receiver<AiStreamEvent>>,
+    pub ai_stream_buffer: String,
+    pub ai_status_message: Option<String>,
+    pub is_running_script: bool,
+    pub script_run_rx: Option<Receiver<ScriptRunEvent>>,
+    pub script_cancel_flag: Option<Arc<AtomicBool>>,
+    pub script_output_logs: Vec<String>,
+    pub ai_key_inputs: Vec<Entity<InputState>>,
+    pub ai_extra_key_inputs: Vec<Entity<InputState>>,
+    pub fetching_models_idx: Option<usize>,
     focus_requested: Arc<AtomicBool>,
 }
 
@@ -78,6 +108,50 @@ impl WinOptApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Buscar instalador..."));
         let args_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Comodín silencioso (ej. /S)"));
+        let ai_extra_key_inputs: Vec<Entity<InputState>> = config
+            .ai
+            .providers
+            .iter()
+            .map(|_| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .masked(true)
+                        .placeholder("Agregar otra API Key de respaldo...")
+                })
+            })
+            .collect();
+
+        let script_prompt_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Describe el script que necesitas (ej. Limpiar caché DNS y reiniciar adaptador Wi-Fi)...")
+        });
+        let script_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Buscar script...")
+        });
+
+        let script_code_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .placeholder("# El script generado o de ejemplo aparecerá aquí en tiempo real...")
+        });
+        let ai_key_inputs: Vec<Entity<InputState>> = config
+            .ai
+            .providers
+            .iter()
+            .map(|p| {
+                let initial = p.api_key.clone();
+                cx.new(|cx| {
+                    let mut st = InputState::new(window, cx)
+                        .masked(true)
+                        .placeholder("Pega tu API Key aquí...");
+                    if !initial.is_empty() {
+                        st.set_value(initial, window, cx);
+                    }
+                    st
+                })
+            })
+            .collect();
+        let main_win_handle = window.window_handle();
 
         let bridge = Arc::new(RwLock::new(WidgetBridge {
             config: config.widget.clone(),
@@ -89,6 +163,31 @@ impl WinOptApp {
 
         let snapshots = optimizer::load_snapshots();
 
+        cx.subscribe_in(
+            &script_prompt_input,
+            window,
+            |this, state, ev: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(ev, gpui_component::input::InputEvent::Change) {
+                    let raw = state.read(cx).value().trim().trim_matches('"').to_string();
+                    let p = std::path::Path::new(&raw);
+                    if !raw.is_empty()
+                        && p.is_file()
+                        && matches!(
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.to_lowercase())
+                                .as_deref(),
+                            Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+                        )
+                    {
+                        this.attach_script_image_from_path(p, window, cx);
+                        state.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+            },
+        )
+        .detach();
+
         let mut app = Self {
             config: config.clone(),
             active_tab: ActiveTab::Installer,
@@ -98,6 +197,9 @@ impl WinOptApp {
             installers: Vec::new(),
             visible_installer_limit: 20,
             installer_scroll_handle: ScrollHandle::new(),
+            examples_scroll_handle: ScrollHandle::new(),
+            script_attached_image: None,
+            script_image_preview_open: false,
             is_scanning: false,
             scan_rx: None,
             scan_prev_selection: HashMap::new(),
@@ -115,6 +217,21 @@ impl WinOptApp {
             is_applying_opt: false,
             widget_window: None,
             widget_bridge: bridge,
+            script_language: ScriptLanguage::PowerShell,
+            script_prompt_input,
+            script_search_input,
+            script_code_input,
+            is_generating_script: false,
+            ai_stream_rx: None,
+            ai_stream_buffer: String::new(),
+            ai_status_message: None,
+            is_running_script: false,
+            script_run_rx: None,
+            script_cancel_flag: None,
+            script_output_logs: Vec::new(),
+            ai_key_inputs,
+            ai_extra_key_inputs,
+            fetching_models_idx: None,
             focus_requested,
         };
 
@@ -268,13 +385,142 @@ impl WinOptApp {
                         should_notify = true;
                     }
 
+                    // Drain AI script generation stream (real-time visualization)
+                    let mut ai_events = Vec::new();
+                    if let Some(ref rx) = this.ai_stream_rx {
+                        while let Ok(ev) = rx.try_recv() {
+                            ai_events.push(ev);
+                        }
+                    }
+                    let mut stream_text_updated = false;
+                    if !ai_events.is_empty() {
+                        should_notify = true;
+                        for ev in ai_events {
+                            match ev {
+                                AiStreamEvent::Reset => {
+                                    this.ai_stream_buffer.clear();
+                                    stream_text_updated = true;
+                                }
+                                AiStreamEvent::Status(msg) => {
+                                    this.ai_status_message = Some(msg);
+                                }
+                                AiStreamEvent::Chunk(chunk) => {
+                                    this.ai_stream_buffer.push_str(&chunk);
+                                    stream_text_updated = true;
+                                }
+                                AiStreamEvent::Done { provider, model } => {
+                                    this.is_generating_script = false;
+                                    this.ai_stream_rx = None;
+                                    let code = ai::strip_markdown_code_fences(&this.ai_stream_buffer);
+                                    this.ai_stream_buffer = code.clone();
+                                    stream_text_updated = true;
+                                    if !code.is_empty() {
+                                        let prompt = this
+                                            .script_prompt_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        let title = if prompt.is_empty() {
+                                            "Script generado con IA".to_string()
+                                        } else {
+                                            let mut t: String = prompt.chars().take(42).collect();
+                                            if prompt.chars().count() > 42 {
+                                                t.push('…');
+                                            }
+                                            t
+                                        };
+                                        let id = format!(
+                                            "{}",
+                                            std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_millis()
+                                        );
+                                        this.config.saved_scripts.insert(
+                                            0,
+                                            SavedScript {
+                                                id,
+                                                title,
+                                                prompt,
+                                                language: this.script_language,
+                                                code,
+                                                provider: provider.clone(),
+                                                model: model.clone(),
+                                            },
+                                        );
+                                        this.config.save();
+                                    }
+                                    this.ai_status_message = Some(format!(
+                                        "Generado con {provider} ({model})"
+                                    ));
+                                }
+                                AiStreamEvent::Error(err) => {
+                                    this.is_generating_script = false;
+                                    this.ai_stream_rx = None;
+                                    this.ai_status_message = Some(err);
+                                }
+                            }
+                        }
+                    }
+
+                    // Drain live script execution output
+                    let mut run_events = Vec::new();
+                    if let Some(ref rx) = this.script_run_rx {
+                        while let Ok(ev) = rx.try_recv() {
+                            run_events.push(ev);
+                        }
+                    }
+                    if !run_events.is_empty() {
+                        should_notify = true;
+                        for ev in run_events {
+                            match ev {
+                                ScriptRunEvent::Output(line) => {
+                                    this.script_output_logs.push(line);
+                                    if this.script_output_logs.len() > 300 {
+                                        this.script_output_logs.remove(0);
+                                    }
+                                }
+                                ScriptRunEvent::Finished(code) => {
+                                    this.is_running_script = false;
+                                    this.script_run_rx = None;
+                                    this.script_cancel_flag = None;
+                                    this.script_output_logs.push(format!(
+                                        "[Finalizado con código de salida {code}]"
+                                    ));
+                                }
+                                ScriptRunEvent::Error(err) => {
+                                    this.is_running_script = false;
+                                    this.script_run_rx = None;
+                                    this.script_cancel_flag = None;
+                                    this.script_output_logs.push(format!("[ERR] {err}"));
+                                }
+                            }
+                        }
+                    }
+
+                    let code_snapshot = if stream_text_updated {
+                        Some((this.script_code_input.clone(), this.ai_stream_buffer.clone()))
+                    } else {
+                        None
+                    };
+
                     if should_notify {
                         cx.notify();
                     }
+                    code_snapshot
                 });
 
-                if ok.is_err() {
-                    break;
+                match ok {
+                    Ok(Some((code_entity, text))) => {
+                        let _ = main_win_handle.update(cx, |_, window, cx| {
+                            code_entity.update(cx, |state, cx| {
+                                state.set_value(text, window, cx);
+                            });
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
             }
         })
@@ -312,6 +558,367 @@ impl WinOptApp {
             return true;
         }
         false
+    }
+
+    pub fn load_example_script(
+        &mut self,
+        code: String,
+        lang: ScriptLanguage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.script_language = lang;
+        self.script_code_input.update(cx, |state, cx| {
+            state.set_value(code, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn delete_saved_script(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.config.saved_scripts.retain(|s| s.id != id);
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn attach_script_image_from_path(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let (mime, img_fmt) = match ext.as_str() {
+            "png" => ("image/png", gpui::ImageFormat::Png),
+            "jpg" | "jpeg" => ("image/jpeg", gpui::ImageFormat::Jpeg),
+            "webp" => ("image/webp", gpui::ImageFormat::Webp),
+            "bmp" => ("image/bmp", gpui::ImageFormat::Bmp),
+            _ => {
+                window.push_notification(
+                    Notification::warning("Formato no soportado. Usa PNG, JPG o WEBP."),
+                    cx,
+                );
+                return;
+            }
+        };
+        if let Ok(bytes) = std::fs::read(path) {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("imagen")
+                .to_string();
+            let gpui_image = std::sync::Arc::new(gpui::Image::from_bytes(img_fmt, bytes.clone()));
+            self.script_attached_image = Some(AttachedScriptImage {
+                name,
+                mime: mime.to_string(),
+                bytes,
+                gpui_image,
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn attach_script_image_from_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Seleccionar imagen".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.attach_script_image_from_path(&path, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn paste_script_image_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(item) = cx.read_from_clipboard() {
+            for entry in item.into_entries() {
+                match entry {
+                    gpui::ClipboardEntry::Image(img) => {
+                        let mime = match img.format {
+                            gpui::ImageFormat::Png => "image/png",
+                            gpui::ImageFormat::Jpeg => "image/jpeg",
+                            gpui::ImageFormat::Webp => "image/webp",
+                            gpui::ImageFormat::Bmp => "image/bmp",
+                            _ => "image/png",
+                        };
+                        let bytes = img.bytes.to_vec();
+                        let gpui_image =
+                            std::sync::Arc::new(gpui::Image::from_bytes(img.format, bytes.clone()));
+                        self.script_attached_image = Some(AttachedScriptImage {
+                            name: "Captura portapapeles".to_string(),
+                            mime: mime.to_string(),
+                            bytes,
+                            gpui_image,
+                        });
+                        window.push_notification(
+                            Notification::success("Imagen pegada desde el portapapeles."),
+                            cx,
+                        );
+                        cx.notify();
+                        return true;
+                    }
+                    gpui::ClipboardEntry::String(s) => {
+                        let raw = s.text().trim().trim_matches('"');
+                        let p = std::path::Path::new(raw);
+                        if p.is_file()
+                            && matches!(
+                                p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.to_lowercase())
+                                    .as_deref(),
+                                Some("png" | "jpg" | "jpeg" | "webp" | "bmp")
+                            )
+                        {
+                            self.attach_script_image_from_path(p, window, cx);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn clear_script_image(&mut self, cx: &mut Context<Self>) {
+        self.script_attached_image = None;
+        self.script_image_preview_open = false;
+        cx.notify();
+    }
+
+    pub fn start_ai_script_generation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_generating_script {
+            return;
+        }
+        let mut prompt = self.script_prompt_input.read(cx).value().trim().to_string();
+        if prompt.is_empty() && self.script_attached_image.is_none() {
+            window.push_notification(
+                Notification::warning("Describe qué script deseas generar o adjunta una imagen."),
+                cx,
+            );
+            return;
+        }
+        if prompt.is_empty() {
+            prompt = "Analiza la imagen adjunta y genera el script de Windows adecuado para resolver el problema o tarea mostrado.".to_string();
+        }
+
+        let existing_code = self.script_code_input.read(cx).value().trim().to_string();
+        if !existing_code.is_empty() && !existing_code.starts_with("# El script generado") {
+            prompt = format!(
+                "Tienes el siguiente script actual:\n\n{existing_code}\n\nModifícalo o mejóralo según esta petición del usuario (manteniendo la interfaz gráfica moderna en modo oscuro si es PowerShell): {prompt}"
+            );
+        }
+
+        self.is_generating_script = true;
+        self.ai_stream_buffer.clear();
+        self.ai_status_message = Some("Conectando con proveedor de IA…".into());
+        self.script_code_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+
+        let attached = self
+            .script_attached_image
+            .as_ref()
+            .map(|img| (img.mime.clone(), img.bytes.clone()));
+
+        let (tx, rx) = mpsc::channel();
+        self.ai_stream_rx = Some(rx);
+        ai::generate_script_streaming(
+            self.config.ai.clone(),
+            prompt,
+            self.script_language,
+            attached,
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn run_current_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_running_script {
+            return;
+        }
+        let code = self.script_code_input.read(cx).value().to_string();
+        if code.trim().is_empty() {
+            window.push_notification(
+                Notification::warning("El editor de script está vacío."),
+                cx,
+            );
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.is_running_script = true;
+        self.script_run_rx = Some(rx);
+        self.script_cancel_flag = Some(cancel_flag.clone());
+        self.script_output_logs.clear();
+        self.script_output_logs.push(format!(
+            "[Ejecutando {} con permisos de Administrador…]",
+            self.script_language.label()
+        ));
+
+        scripts::run_script_streaming(code, self.script_language, cancel_flag, move |ev| {
+            let _ = tx.send(ev);
+        });
+        cx.notify();
+    }
+
+    pub fn stop_running_script(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.script_cancel_flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+        cx.notify();
+    }
+
+    pub fn save_ai_api_key(
+        &mut self,
+        idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(prov), Some(input)) = (
+            self.config.ai.providers.get_mut(idx),
+            self.ai_key_inputs.get(idx),
+        ) {
+            let label = prov.kind.label();
+            prov.api_key = input.read(cx).value().trim().to_string();
+            self.config.save();
+            if let Some(w) = window {
+                w.push_notification(
+                    Notification::success(format!("Clave guardada para {label}")),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn add_extra_ai_api_key(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.ai_extra_key_inputs.get(idx).cloned() else {
+            return;
+        };
+        let val = input.read(cx).value().trim().to_string();
+        if val.is_empty() {
+            return;
+        }
+        if let Some(prov) = self.config.ai.providers.get_mut(idx) {
+            if prov.api_key.trim() != val && !prov.extra_api_keys.iter().any(|k| k.trim() == val) {
+                prov.extra_api_keys.push(val);
+                let label = prov.kind.label().to_string();
+                self.config.save();
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                window.push_notification(
+                    Notification::success(format!("Clave adicional agregada a {label}")),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn remove_extra_ai_api_key(
+        &mut self,
+        provider_idx: usize,
+        key_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prov) = self.config.ai.providers.get_mut(provider_idx) {
+            if key_idx < prov.extra_api_keys.len() {
+                prov.extra_api_keys.remove(key_idx);
+                self.config.save();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_ai_models(
+        &mut self,
+        idx: usize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.fetching_models_idx.is_some() {
+            return;
+        }
+        self.save_ai_api_key(idx, None, cx);
+        let Some(prov) = self.config.ai.providers.get(idx).cloned() else {
+            return;
+        };
+        let keys = prov.all_api_keys();
+        if keys.is_empty() {
+            if let Some(w) = window {
+                w.push_notification(
+                    Notification::warning("Ingresa una API Key primero."),
+                    cx,
+                );
+            }
+            return;
+        }
+
+        self.fetching_models_idx = Some(idx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut last_err = String::new();
+                    for k in keys {
+                        match ai::fetch_models_for_provider(prov.kind, &k) {
+                            Ok(m) => return Ok(m),
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    Err(last_err)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.fetching_models_idx = None;
+                if let Ok(models) = res
+                    && let Some(p) = this.config.ai.providers.get_mut(idx)
+                {
+                    if !models.contains(&p.selected_model)
+                        && let Some(first) = models.first()
+                    {
+                        p.selected_model = first.clone();
+                    }
+                    p.available_models = models;
+                    this.config.save();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn pick_installer_folders(&mut self, cx: &mut Context<Self>) {
@@ -1089,6 +1696,20 @@ impl Render for WinOptApp {
                                         }),
                                     ))
                                     .child(nav_card(
+                                        "nav-scripts",
+                                        "Scripts IA",
+                                        "Generador y ejecutor",
+                                        AppIcon::Wrench,
+                                        pal.accent_cpu,
+                                        self.active_tab == ActiveTab::ScriptGenerator,
+                                        effective_collapsed,
+                                        pal,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = ActiveTab::ScriptGenerator;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(nav_card(
                                         "nav-widgets",
                                         "Widgets HUD",
                                         "Monitor flotante",
@@ -1099,6 +1720,20 @@ impl Render for WinOptApp {
                                         pal,
                                         cx.listener(|this, _, _, cx| {
                                             this.active_tab = ActiveTab::Widgets;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(nav_card(
+                                        "nav-settings",
+                                        "Ajustes",
+                                        "API Keys y modelos IA",
+                                        AppIcon::Sliders,
+                                        pal.accent_gpu,
+                                        self.active_tab == ActiveTab::Settings,
+                                        effective_collapsed,
+                                        pal,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = ActiveTab::Settings;
                                             cx.notify();
                                         }),
                                     )),
@@ -1204,8 +1839,15 @@ impl Render for WinOptApp {
                                         render_advanced_optimizer_view(self, window, cx)
                                             .into_any_element()
                                     }
+                                    ActiveTab::ScriptGenerator => {
+                                        render_script_generator_view(self, window, cx)
+                                            .into_any_element()
+                                    }
                                     ActiveTab::Widgets => {
                                         render_widgets_view(self, window, cx).into_any_element()
+                                    }
+                                    ActiveTab::Settings => {
+                                        render_settings_view(self, window, cx).into_any_element()
                                     }
                                 },
                             )),
