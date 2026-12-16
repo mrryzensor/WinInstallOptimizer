@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod ai;
+mod automation;
+mod disk_cleaner;
 mod icons;
 mod installer;
 mod metrics;
@@ -72,6 +74,8 @@ fn main() {
             cx.new(|cx| Root::new(any_view, window, cx))
         })
         .expect("No se pudo abrir la ventana principal");
+
+        win32::apply_app_window_icon_async();
     });
 
     stop_telemetry.store(true, Ordering::SeqCst);

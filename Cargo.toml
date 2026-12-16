@@ -1,6 +1,6 @@
 [package]
 name = "win-install-optimizer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Desatendido app installer, real-time system metrics, RAM optimizer & guided Windows optimizer with rollback"
 

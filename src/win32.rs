@@ -28,6 +28,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_WAIT,
@@ -41,10 +42,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, DefWindowProcW, DestroyIcon, EnumWindows, GWL_EXSTYLE,
     GWLP_WNDPROC, GetIconInfo, GetWindowLongPtrW, GetWindowLongW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IsWindowVisible,
-    MB_ICONERROR, MB_OK, MessageBoxW, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-    ShowWindow, WM_NCCALCSIZE, WNDPROC, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO,
+    IMAGE_ICON, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MB_ICONERROR, MB_OK,
+    MessageBoxW, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+    ShowWindow, WM_NCCALCSIZE, WM_SETICON, WNDPROC, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -563,5 +565,60 @@ pub fn open_url(url: &str) {
             .args(["/C", "start", "", &url_owned])
             .creation_flags(0x0800_0000)
             .spawn();
+    });
+}
+
+/// Applies the embedded PE `RT_GROUP_ICON` (resource ID 1) onto the main GPUI window's HWND
+/// via `WM_SETICON` (`ICON_BIG` & `ICON_SMALL`) so the Windows Taskbar and Alt+Tab show our custom icon.
+pub fn apply_app_window_icon_async() {
+    let pid = std::process::id();
+    std::thread::spawn(move || {
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            unsafe {
+                let mut target = EnumTarget {
+                    pid,
+                    title_exact: "WinInstallOptimizer".into(),
+                    found: None,
+                };
+                let _ = EnumWindows(
+                    Some(enum_window_proc),
+                    LPARAM(&mut target as *mut _ as isize),
+                );
+                if let Some(hwnd) = target.found {
+                    if let Ok(hmod) = GetModuleHandleW(None) {
+                        let hinst = HINSTANCE(hmod.0);
+                        // Ordinal resource ID 1 -> MAKEINTRESOURCEW(1)
+                        let res_id = PCWSTR(1usize as *const u16);
+                        if let Ok(big) =
+                            LoadImageW(Some(hinst), res_id, IMAGE_ICON, 64, 64, LR_SHARED)
+                        {
+                            let _ = SendMessageW(
+                                hwnd,
+                                WM_SETICON,
+                                Some(WPARAM(ICON_BIG as usize)),
+                                Some(LPARAM(big.0 as isize)),
+                            );
+                        }
+                        if let Ok(small) = LoadImageW(
+                            Some(hinst),
+                            res_id,
+                            IMAGE_ICON,
+                            24,
+                            24,
+                            LR_SHARED | LR_DEFAULTSIZE,
+                        ) {
+                            let _ = SendMessageW(
+                                hwnd,
+                                WM_SETICON,
+                                Some(WPARAM(ICON_SMALL as usize)),
+                                Some(LPARAM(small.0 as isize)),
+                            );
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     });
 }

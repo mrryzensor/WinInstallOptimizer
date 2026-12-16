@@ -1,17 +1,24 @@
 use crate::ai::{self, AiStreamEvent};
+use crate::automation::{self, AutomationCompletion, AutomationRuntime};
+use crate::disk_cleaner::{self, DiskCleanerEvent};
 use crate::icons::AppIcon;
 use crate::installer::{self, InstallerEvent, QueueControl, ScanEvent};
 use crate::models::{
-    ActiveTab, AppConfig, InstallerItem, InstallerStatus, OptimizationAction, RamCleanResult,
-    SavedScript, ScriptLanguage, SystemSnapshot, SystemTelemetry,
+    ActiveTab, AppConfig, AutomationActionKind, AutomationEventLog, AutomationProfilePreset,
+    AutomationRule, AutomationTriggerKind, DiskCleanerSubTab, DriveVolumeInfo, DuplicateGroup,
+    FolderHotspot, InstallerItem, InstallerStatus, JunkCategoryItem, LargeFileEntry,
+    OptimizationAction, RamCleanResult, SavedScript, ScriptLanguage, SystemSnapshot,
+    SystemTelemetry, format_bytes_human,
 };
 use crate::optimizer;
 use crate::scripts::{self, ScriptRunEvent};
 use crate::ui::advanced_optimizer_view::render_advanced_optimizer_view;
+use crate::ui::automation_view::render_automation_view;
 use crate::ui::charts::minimalist_area_chart;
 use crate::ui::desktop_widget::{
     DesktopWidgetView, WidgetBridge, WidgetCommand, compute_widget_size,
 };
+use crate::ui::disk_cleaner_view::render_disk_cleaner_view;
 use crate::ui::installer_view::render_installer_view;
 use crate::ui::optimizer_view::render_metrics_and_ram_view;
 use crate::ui::scripts_view::render_script_generator_view;
@@ -91,6 +98,38 @@ pub struct WinOptApp {
     pub ai_key_inputs: Vec<Entity<InputState>>,
     pub ai_extra_key_inputs: Vec<Entity<InputState>>,
     pub fetching_models_idx: Option<usize>,
+    pub automation_runtime: AutomationRuntime,
+    pub automation_tx: mpsc::Sender<AutomationCompletion>,
+    pub automation_rx: Receiver<AutomationCompletion>,
+    pub automation_scroll_handle: ScrollHandle,
+    pub show_automation_builder: bool,
+    pub automation_rule_name_input: Entity<InputState>,
+    pub draft_rule_trigger: AutomationTriggerKind,
+    pub draft_rule_threshold: u32,
+    pub draft_rule_action: AutomationActionKind,
+    pub draft_rule_cooldown: u32,
+    pub draft_rule_script_id: Option<String>,
+    pub disk_sub_tab: DiskCleanerSubTab,
+    pub disk_volumes: Vec<DriveVolumeInfo>,
+    pub disk_scan_root: std::path::PathBuf,
+    pub disk_junk_items: Vec<JunkCategoryItem>,
+    pub disk_large_files: Vec<LargeFileEntry>,
+    pub disk_visible_large_limit: usize,
+    pub disk_large_min_mb: u64,
+    pub disk_duplicates: Vec<DuplicateGroup>,
+    pub disk_dup_min_mb: u64,
+    pub disk_dup_custom_roots: Vec<std::path::PathBuf>,
+    pub disk_hotspots: Vec<FolderHotspot>,
+    pub disk_hiberfil_bytes: u64,
+    pub disk_is_busy: bool,
+    pub disk_status_msg: Option<String>,
+    pub disk_cancel_flag: Option<Arc<AtomicBool>>,
+    pub disk_tx: mpsc::Sender<DiskCleanerEvent>,
+    pub disk_rx: Receiver<DiskCleanerEvent>,
+    pub disk_junk_scroll: ScrollHandle,
+    pub disk_large_scroll: ScrollHandle,
+    pub disk_dup_scroll: ScrollHandle,
+    pub disk_initial_scanned: bool,
     focus_requested: Arc<AtomicBool>,
 }
 
@@ -128,6 +167,17 @@ impl WinOptApp {
         let script_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Buscar script...")
         });
+
+        let automation_rule_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Nombre de la regla (ej. Limpiar RAM al 82%)...")
+        });
+        let (automation_tx, automation_rx) = mpsc::channel();
+        let (disk_tx, disk_rx) = mpsc::channel();
+        let disk_volumes = disk_cleaner::list_drive_volumes();
+        let default_disk_root = disk_volumes
+            .first()
+            .map(|v| std::path::PathBuf::from(&v.root))
+            .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
 
         let script_code_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -232,6 +282,38 @@ impl WinOptApp {
             ai_key_inputs,
             ai_extra_key_inputs,
             fetching_models_idx: None,
+            automation_runtime: AutomationRuntime::new(),
+            automation_tx,
+            automation_rx,
+            automation_scroll_handle: ScrollHandle::new(),
+            show_automation_builder: false,
+            automation_rule_name_input,
+            draft_rule_trigger: AutomationTriggerKind::RamUsageAbove,
+            draft_rule_threshold: 80,
+            draft_rule_action: AutomationActionKind::OptimizeRam,
+            draft_rule_cooldown: 5,
+            draft_rule_script_id: None,
+            disk_sub_tab: DiskCleanerSubTab::QuickJunk,
+            disk_volumes,
+            disk_scan_root: default_disk_root,
+            disk_junk_items: JunkCategoryItem::default_list(),
+            disk_large_files: Vec::new(),
+            disk_visible_large_limit: 40,
+            disk_large_min_mb: 100,
+            disk_duplicates: Vec::new(),
+            disk_dup_min_mb: 5,
+            disk_dup_custom_roots: Vec::new(),
+            disk_hotspots: Vec::new(),
+            disk_hiberfil_bytes: 0,
+            disk_is_busy: false,
+            disk_status_msg: None,
+            disk_cancel_flag: None,
+            disk_tx,
+            disk_rx,
+            disk_junk_scroll: ScrollHandle::new(),
+            disk_large_scroll: ScrollHandle::new(),
+            disk_dup_scroll: ScrollHandle::new(),
+            disk_initial_scanned: false,
             focus_requested,
         };
 
@@ -505,21 +587,181 @@ impl WinOptApp {
                         None
                     };
 
+                    // Evaluate event-driven automation rules against real-time system metrics
+                    let latest_metrics = this.telemetry.read().latest;
+                    this.automation_runtime.evaluate_tick(
+                        &this.config.automation,
+                        &latest_metrics,
+                        &this.config.saved_scripts,
+                        &this.automation_tx,
+                    );
+
+                    // Drain completed automation actions
+                    let mut auto_toasts: Vec<(bool, String)> = Vec::new();
+                    while let Ok(done) = this.automation_rx.try_recv() {
+                        should_notify = true;
+                        this.automation_runtime.mark_finished(&done.rule_id);
+                        if let Some(ram_res) = done.ram_result {
+                            this.last_ram_clean = Some(ram_res);
+                        }
+                        if let Some(rule) = this
+                            .config
+                            .automation
+                            .rules
+                            .iter_mut()
+                            .find(|r| r.id == done.rule_id)
+                        {
+                            rule.trigger_count += 1;
+                            rule.last_triggered_display = Some(done.timestamp.clone());
+                            rule.last_result_summary = Some(done.action_summary.clone());
+                        }
+                        if this.config.automation.notify_on_trigger {
+                            auto_toasts.push((
+                                done.success,
+                                format!("[Auto] {}: {}", done.rule_name, done.action_summary),
+                            ));
+                        }
+                        automation::push_history_log(
+                            &mut this.config.automation,
+                            AutomationEventLog {
+                                timestamp: done.timestamp,
+                                rule_name: done.rule_name,
+                                trigger_detail: done.trigger_detail,
+                                action_summary: done.action_summary,
+                                success: done.success,
+                            },
+                        );
+                        this.config.save();
+                    }
+
+                    // Auto-expand large files list when scrolling near bottom
+                    if this.active_tab == ActiveTab::DiskCleaner
+                        && this.disk_sub_tab == DiskCleanerSubTab::LargeFiles
+                        && this.check_large_files_scroll_more()
+                    {
+                        should_notify = true;
+                    }
+
+                    // Drain Disk Cleaner background events
+                    while let Ok(dev) = this.disk_rx.try_recv() {
+                        should_notify = true;
+                        match dev {
+                            DiskCleanerEvent::Progress(msg) => {
+                                this.disk_status_msg = Some(msg);
+                            }
+                            DiskCleanerEvent::JunkScanDone(results) => {
+                                this.disk_is_busy = false;
+                                this.disk_cancel_flag = None;
+                                let mut total_b = 0u64;
+                                for (id, cnt, sz) in results {
+                                    total_b += sz;
+                                    if let Some(it) =
+                                        this.disk_junk_items.iter_mut().find(|i| i.id == id)
+                                    {
+                                        it.scanned = true;
+                                        it.file_count = cnt;
+                                        it.size_bytes = sz;
+                                    }
+                                }
+                                this.disk_status_msg = Some(format!(
+                                    "Análisis completado: {} detectados en total",
+                                    format_bytes_human(total_b)
+                                ));
+                            }
+                            DiskCleanerEvent::JunkCleanDone {
+                                deleted_files,
+                                freed_bytes,
+                                per_category_cleared,
+                            } => {
+                                this.disk_is_busy = false;
+                                this.disk_cancel_flag = None;
+                                for cid in per_category_cleared {
+                                    if let Some(it) =
+                                        this.disk_junk_items.iter_mut().find(|i| i.id == cid)
+                                    {
+                                        it.file_count = 0;
+                                        it.size_bytes = 0;
+                                        it.scanned = true;
+                                    }
+                                }
+                                this.disk_volumes = disk_cleaner::list_drive_volumes();
+                                let msg = format!(
+                                    "Limpieza completada: {} liberados ({deleted_files} archivos eliminados)",
+                                    format_bytes_human(freed_bytes)
+                                );
+                                this.disk_status_msg = Some(msg.clone());
+                                auto_toasts.push((true, msg));
+                            }
+                            DiskCleanerEvent::LargeFilesDone(files) => {
+                                this.disk_is_busy = false;
+                                this.disk_cancel_flag = None;
+                                let count = files.len();
+                                let sum: u64 = files.iter().map(|f| f.size_bytes).sum();
+                                this.disk_large_files = files;
+                                this.disk_visible_large_limit = 40;
+                                this.disk_status_msg = Some(format!(
+                                    "{count} archivos grandes encontrados ({})",
+                                    format_bytes_human(sum)
+                                ));
+                            }
+                            DiskCleanerEvent::DuplicatesDone(groups) => {
+                                this.disk_is_busy = false;
+                                this.disk_cancel_flag = None;
+                                let wasted: u64 = groups
+                                    .iter()
+                                    .map(|g| {
+                                        g.size_bytes.saturating_mul((g.items.len() - 1) as u64)
+                                    })
+                                    .sum();
+                                let g_cnt = groups.len();
+                                this.disk_duplicates = groups;
+                                this.disk_status_msg = Some(format!(
+                                    "{g_cnt} grupos duplicados · {} recuperables",
+                                    format_bytes_human(wasted)
+                                ));
+                            }
+                            DiskCleanerEvent::HotspotsDone {
+                                hotspots,
+                                hiberfil_bytes,
+                            } => {
+                                this.disk_hotspots = hotspots;
+                                this.disk_hiberfil_bytes = hiberfil_bytes;
+                            }
+                            DiskCleanerEvent::ToolFinished { success, message } => {
+                                this.disk_is_busy = false;
+                                this.disk_volumes = disk_cleaner::list_drive_volumes();
+                                this.disk_status_msg = Some(message.clone());
+                                auto_toasts.push((success, message));
+                                disk_cleaner::start_hotspots_scan(this.disk_tx.clone());
+                            }
+                        }
+                    }
+
                     if should_notify {
                         cx.notify();
                     }
-                    code_snapshot
+                    (code_snapshot, auto_toasts)
                 });
 
                 match ok {
-                    Ok(Some((code_entity, text))) => {
-                        let _ = main_win_handle.update(cx, |_, window, cx| {
-                            code_entity.update(cx, |state, cx| {
-                                state.set_value(text, window, cx);
+                    Ok((code_snap, auto_toasts)) => {
+                        if code_snap.is_some() || !auto_toasts.is_empty() {
+                            let _ = main_win_handle.update(cx, |_, window, cx| {
+                                if let Some((code_entity, text)) = code_snap {
+                                    code_entity.update(cx, |state, cx| {
+                                        state.set_value(text, window, cx);
+                                    });
+                                }
+                                for (success, msg) in auto_toasts {
+                                    if success {
+                                        window.push_notification(Notification::success(msg), cx);
+                                    } else {
+                                        window.push_notification(Notification::warning(msg), cx);
+                                    }
+                                }
                             });
-                        });
+                        }
                     }
-                    Ok(None) => {}
                     Err(_) => break,
                 }
             }
@@ -543,6 +785,391 @@ impl WinOptApp {
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
         self.config.save();
+        cx.notify();
+    }
+
+    pub fn apply_automation_profile(
+        &mut self,
+        preset: AutomationProfilePreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.automation.active_profile = preset;
+        self.config.automation.rules = preset.preset_rules();
+        self.config.save();
+        window.push_notification(
+            Notification::success(format!("Perfil activado: {}", preset.label())),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_automation_rule(&mut self, rule_id: &str, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(r) = self
+            .config
+            .automation
+            .rules
+            .iter_mut()
+            .find(|r| r.id == rule_id)
+        {
+            r.enabled = enabled;
+            self.config.automation.active_profile = AutomationProfilePreset::Custom;
+            self.config.save();
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_rule_threshold(&mut self, rule_id: &str, increase: bool, cx: &mut Context<Self>) {
+        if let Some(r) = self
+            .config
+            .automation
+            .rules
+            .iter_mut()
+            .find(|r| r.id == rule_id)
+        {
+            let (min_v, max_v, step) = r.trigger.step_bounds();
+            r.threshold = if increase {
+                (r.threshold + step).min(max_v)
+            } else {
+                r.threshold.saturating_sub(step).max(min_v)
+            };
+            self.config.automation.active_profile = AutomationProfilePreset::Custom;
+            self.config.save();
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_rule_cooldown(&mut self, rule_id: &str, cx: &mut Context<Self>) {
+        const STEPS: [u32; 6] = [1, 3, 5, 15, 30, 60];
+        if let Some(r) = self
+            .config
+            .automation
+            .rules
+            .iter_mut()
+            .find(|r| r.id == rule_id)
+        {
+            let next = STEPS
+                .iter()
+                .copied()
+                .find(|&s| s > r.cooldown_minutes)
+                .unwrap_or(STEPS[0]);
+            r.cooldown_minutes = next;
+            self.config.automation.active_profile = AutomationProfilePreset::Custom;
+            self.config.save();
+        }
+        cx.notify();
+    }
+
+    pub fn delete_automation_rule(&mut self, rule_id: &str, cx: &mut Context<Self>) {
+        self.config.automation.rules.retain(|r| r.id != rule_id);
+        self.config.automation.active_profile = AutomationProfilePreset::Custom;
+        self.config.save();
+        cx.notify();
+    }
+
+    pub fn test_automation_rule_now(&mut self, rule_id: &str, cx: &mut Context<Self>) {
+        if let Some(rule) = self
+            .config
+            .automation
+            .rules
+            .iter()
+            .find(|r| r.id == rule_id)
+            .cloned()
+        {
+            self.automation_runtime.trigger_rule_now(
+                &rule,
+                &self.config.saved_scripts,
+                &self.automation_tx,
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn create_custom_automation_rule(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_name = self
+            .automation_rule_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let name = if raw_name.is_empty() {
+            format!(
+                "{} -> {}",
+                self.draft_rule_trigger.label(),
+                self.draft_rule_action.label()
+            )
+        } else {
+            raw_name
+        };
+
+        let id = format!(
+            "custom-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        );
+        let script_id = if self.draft_rule_action == AutomationActionKind::RunSavedScript {
+            self.draft_rule_script_id
+                .clone()
+                .or_else(|| self.config.saved_scripts.first().map(|s| s.id.clone()))
+        } else {
+            None
+        };
+
+        self.config.automation.rules.insert(
+            0,
+            AutomationRule {
+                id,
+                name,
+                enabled: true,
+                trigger: self.draft_rule_trigger,
+                threshold: self.draft_rule_threshold,
+                action: self.draft_rule_action,
+                saved_script_id: script_id,
+                cooldown_minutes: self.draft_rule_cooldown.max(1),
+                trigger_count: 0,
+                last_triggered_display: None,
+                last_result_summary: None,
+            },
+        );
+        self.config.automation.active_profile = AutomationProfilePreset::Custom;
+        self.config.save();
+        self.show_automation_builder = false;
+        self.automation_rule_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        window.push_notification(
+            Notification::success("Nueva regla automática creada y activada."),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_automation_windows_startup(
+        &mut self,
+        enable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match automation::configure_windows_startup_task(enable) {
+            Ok(msg) => {
+                self.config.automation.run_on_windows_startup = enable;
+                self.config.save();
+                window.push_notification(Notification::success(msg), cx);
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(err), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_disk_cleaner_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = ActiveTab::DiskCleaner;
+        self.disk_volumes = disk_cleaner::list_drive_volumes();
+        if !self.disk_initial_scanned {
+            self.disk_initial_scanned = true;
+            self.start_disk_junk_scan(cx);
+            disk_cleaner::start_hotspots_scan(self.disk_tx.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn set_disk_sub_tab(&mut self, tab: DiskCleanerSubTab, cx: &mut Context<Self>) {
+        self.disk_sub_tab = tab;
+        if tab == DiskCleanerSubTab::SystemTools && self.disk_hotspots.is_empty() {
+            disk_cleaner::start_hotspots_scan(self.disk_tx.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_disk_volumes(&mut self, cx: &mut Context<Self>) {
+        self.disk_volumes = disk_cleaner::list_drive_volumes();
+        cx.notify();
+    }
+
+    pub fn cancel_disk_cleaner_op(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref flag) = self.disk_cancel_flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.disk_is_busy = false;
+        self.disk_status_msg = Some("Operación detenida por el usuario".into());
+        cx.notify();
+    }
+
+    pub fn start_disk_junk_scan(&mut self, cx: &mut Context<Self>) {
+        if self.disk_is_busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.disk_is_busy = true;
+        self.disk_cancel_flag = Some(cancel.clone());
+        self.disk_status_msg = Some("Analizando temporales y cachés...".into());
+        disk_cleaner::start_junk_scan(cancel, self.disk_tx.clone());
+        cx.notify();
+    }
+
+    pub fn start_disk_junk_clean(&mut self, cx: &mut Context<Self>) {
+        if self.disk_is_busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.disk_is_busy = true;
+        self.disk_cancel_flag = Some(cancel.clone());
+        self.disk_status_msg = Some("Eliminando archivos basura seleccionados...".into());
+        disk_cleaner::start_junk_clean(
+            self.disk_junk_items.clone(),
+            cancel,
+            self.disk_tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub fn pick_disk_scan_folder(&mut self, for_duplicates: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { win32::pick_folders_native("WinInstallOptimizer") })
+                .await;
+            if !picked.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    if for_duplicates {
+                        this.disk_dup_custom_roots = picked;
+                    } else if let Some(first) = picked.into_iter().next() {
+                        this.disk_scan_root = first;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_disk_large_files_scan(&mut self, cx: &mut Context<Self>) {
+        if self.disk_is_busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.disk_is_busy = true;
+        self.disk_cancel_flag = Some(cancel.clone());
+        self.disk_large_files.clear();
+        self.disk_status_msg = Some(format!(
+            "Buscando archivos ≥ {} MB en {}...",
+            self.disk_large_min_mb,
+            self.disk_scan_root.display()
+        ));
+        disk_cleaner::start_large_files_scan(
+            self.disk_scan_root.clone(),
+            self.disk_large_min_mb,
+            cancel,
+            self.disk_tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub fn check_large_files_scroll_more(&mut self) -> bool {
+        if self.disk_visible_large_limit >= self.disk_large_files.len() {
+            return false;
+        }
+        let max_h = f32::from(self.disk_large_scroll.max_offset().height);
+        let cur_y = -f32::from(self.disk_large_scroll.offset().y);
+        if max_h <= 12.0 || cur_y >= (max_h - 220.0) {
+            self.disk_visible_large_limit =
+                (self.disk_visible_large_limit + 30).min(self.disk_large_files.len());
+            return true;
+        }
+        false
+    }
+
+    pub fn delete_selected_large_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let to_delete: Vec<_> = self
+            .disk_large_files
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| f.path.clone())
+            .collect();
+        if to_delete.is_empty() {
+            return;
+        }
+        let (deleted, freed) = disk_cleaner::delete_files_batch(&to_delete);
+        self.disk_large_files.retain(|f| f.path.exists());
+        self.disk_volumes = disk_cleaner::list_drive_volumes();
+        let msg = format!(
+            "Eliminados {deleted} archivos grandes ({} liberados)",
+            format_bytes_human(freed)
+        );
+        self.disk_status_msg = Some(msg.clone());
+        window.push_notification(Notification::success(msg), cx);
+        cx.notify();
+    }
+
+    pub fn start_disk_duplicates_scan(&mut self, cx: &mut Context<Self>) {
+        if self.disk_is_busy {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.disk_is_busy = true;
+        self.disk_cancel_flag = Some(cancel.clone());
+        self.disk_duplicates.clear();
+        let roots = if self.disk_dup_custom_roots.is_empty() {
+            disk_cleaner::default_user_duplicate_folders()
+        } else {
+            self.disk_dup_custom_roots.clone()
+        };
+        self.disk_status_msg = Some("Iniciando búsqueda de duplicados en 3 fases...".into());
+        disk_cleaner::start_duplicates_scan(
+            roots,
+            self.disk_dup_min_mb,
+            cancel,
+            self.disk_tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub fn delete_selected_duplicates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut to_delete = Vec::new();
+        for g in &self.disk_duplicates {
+            for it in &g.items {
+                if it.selected {
+                    to_delete.push(it.path.clone());
+                }
+            }
+        }
+        if to_delete.is_empty() {
+            return;
+        }
+        let (deleted, freed) = disk_cleaner::delete_files_batch(&to_delete);
+        for g in &mut self.disk_duplicates {
+            g.items.retain(|it| it.path.exists());
+        }
+        self.disk_duplicates.retain(|g| g.items.len() >= 2);
+        self.disk_volumes = disk_cleaner::list_drive_volumes();
+        let msg = format!(
+            "Eliminadas {deleted} copias duplicadas ({} recuperados)",
+            format_bytes_human(freed)
+        );
+        self.disk_status_msg = Some(msg.clone());
+        window.push_notification(Notification::success(msg), cx);
+        cx.notify();
+    }
+
+    pub fn scan_disk_hotspots(&mut self, cx: &mut Context<Self>) {
+        self.disk_status_msg = Some("Calculando tamaño de carpetas del perfil...".into());
+        disk_cleaner::start_hotspots_scan(self.disk_tx.clone());
+        cx.notify();
+    }
+
+    pub fn run_disk_space_tool(&mut self, tool_id: &'static str, cx: &mut Context<Self>) {
+        if self.disk_is_busy {
+            return;
+        }
+        self.disk_is_busy = true;
+        self.disk_status_msg = Some("Ejecutando herramienta de optimización de espacio...".into());
+        disk_cleaner::run_system_space_tool(tool_id, self.disk_tx.clone());
         cx.notify();
     }
 
@@ -1549,9 +2176,9 @@ impl Render for WinOptApp {
                                         })),
                                 )
                                 .child(
-                                    Icon::new(AppIcon::ShieldCheck)
+                                    Icon::new(AppIcon::AppLogo)
                                         .size(px(16.0))
-                                        .text_color(pal.accent_ram),
+                                        .text_color(pal.accent_cpu),
                                 )
                                 .child(
                                     div()
@@ -1639,9 +2266,13 @@ impl Render for WinOptApp {
                             // Top: Navigation Cards
                             .child(
                                 div()
+                                    .id("sidebar-nav-scroll")
                                     .flex()
                                     .flex_col()
-                                    .gap_1p5()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .gap_1()
                                     .when(!effective_collapsed, |d| {
                                         d.child(
                                             div()
@@ -1682,6 +2313,19 @@ impl Render for WinOptApp {
                                         }),
                                     ))
                                     .child(nav_card(
+                                        "nav-disk",
+                                        "Limpiador Disco",
+                                        "Basura, grandes y dups",
+                                        AppIcon::HardDrive,
+                                        pal.accent_disk,
+                                        self.active_tab == ActiveTab::DiskCleaner,
+                                        effective_collapsed,
+                                        pal,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_disk_cleaner_tab(cx);
+                                        }),
+                                    ))
+                                    .child(nav_card(
                                         "nav-adv",
                                         "Optimizador",
                                         "Servicios y reversión",
@@ -1692,6 +2336,20 @@ impl Render for WinOptApp {
                                         pal,
                                         cx.listener(|this, _, _, cx| {
                                             this.active_tab = ActiveTab::AdvancedOptimizer;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(nav_card(
+                                        "nav-auto",
+                                        "Tareas Auto",
+                                        "Perfiles y eventos",
+                                        AppIcon::Workflow,
+                                        pal.accent_ram,
+                                        self.active_tab == ActiveTab::Automation,
+                                        effective_collapsed,
+                                        pal,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = ActiveTab::Automation;
                                             cx.notify();
                                         }),
                                     ))
@@ -1835,8 +2493,16 @@ impl Render for WinOptApp {
                                         render_metrics_and_ram_view(self, window, cx)
                                             .into_any_element()
                                     }
+                                    ActiveTab::DiskCleaner => {
+                                        render_disk_cleaner_view(self, window, cx)
+                                            .into_any_element()
+                                    }
                                     ActiveTab::AdvancedOptimizer => {
                                         render_advanced_optimizer_view(self, window, cx)
+                                            .into_any_element()
+                                    }
+                                    ActiveTab::Automation => {
+                                        render_automation_view(self, window, cx)
                                             .into_any_element()
                                     }
                                     ActiveTab::ScriptGenerator => {

@@ -16,15 +16,74 @@ use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFO
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW,
 };
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::{
-    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+    GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::GetSystemTimes;
-use windows::core::w;
+use windows::core::{PCWSTR, s, w};
 
 #[inline]
 fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+/// Reads primary system drive (`%SystemDrive%\`, fallback `C:\`) storage capacity: `(used_percent, used_gb, total_gb)`.
+fn read_system_disk_capacity() -> (f32, f32, f32) {
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let root = format!("{sys_drive}\\");
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut total_bytes = 0u64;
+    let mut total_free_bytes = 0u64;
+    unsafe {
+        if GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            None,
+            Some(&mut total_bytes),
+            Some(&mut total_free_bytes),
+        )
+        .is_ok()
+            && total_bytes > 0
+        {
+            let used_bytes = total_bytes.saturating_sub(total_free_bytes);
+            let total_gb = total_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+            let used_gb = used_bytes as f32 / (1024.0 * 1024.0 * 1024.0);
+            let pct = ((used_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            return (pct, used_gb, total_gb);
+        }
+    }
+    (0.0, 0.0, 0.0)
+}
+
+/// Queries user keyboard/mouse idle duration in seconds via `user32!GetLastInputInfo`.
+fn read_user_idle_seconds() -> u64 {
+    #[repr(C)]
+    struct LastInputInfo {
+        cb_size: u32,
+        dw_time: u32,
+    }
+    type GetLastInputInfoFn = unsafe extern "system" fn(*mut LastInputInfo) -> i32;
+
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+            return 0;
+        };
+        let Some(proc) = GetProcAddress(user32, s!("GetLastInputInfo")) else {
+            return 0;
+        };
+        let func: GetLastInputInfoFn = std::mem::transmute(proc);
+        let mut info = LastInputInfo {
+            cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+            dw_time: 0,
+        };
+        if func(&mut info) != 0 {
+            let now_tick = GetTickCount64() as u32;
+            let elapsed_ms = now_tick.wrapping_sub(info.dw_time);
+            return (elapsed_ms / 1000) as u64;
+        }
+    }
+    0
 }
 
 fn read_cpu_info() -> (String, usize) {
@@ -355,6 +414,10 @@ pub fn start_telemetry_sampler(
                         (0.0, 0.0, 0.0, 0.0, 0.0)
                     };
 
+                let (sys_disk_used_percent, sys_disk_used_gb, sys_disk_total_gb) =
+                    read_system_disk_capacity();
+                let idle_seconds = read_user_idle_seconds();
+
                 let point = SystemMetricsPoint {
                     cpu_percent,
                     gpu_percent,
@@ -367,6 +430,10 @@ pub fn start_telemetry_sampler(
                     disk_write_mb_s,
                     vram_used_gb,
                     vram_total_gb,
+                    sys_disk_used_percent,
+                    sys_disk_used_gb,
+                    sys_disk_total_gb,
+                    idle_seconds,
                 };
 
                 {

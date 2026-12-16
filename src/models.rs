@@ -8,7 +8,9 @@ use std::sync::Arc;
 pub enum ActiveTab {
     Installer,
     MetricsAndRam,
+    DiskCleaner,
     AdvancedOptimizer,
+    Automation,
     ScriptGenerator,
     Widgets,
     Settings,
@@ -142,6 +144,14 @@ pub struct SystemMetricsPoint {
     pub disk_write_mb_s: f32,
     pub vram_used_gb: f32,
     pub vram_total_gb: f32,
+    #[serde(default)]
+    pub sys_disk_used_percent: f32,
+    #[serde(default)]
+    pub sys_disk_used_gb: f32,
+    #[serde(default)]
+    pub sys_disk_total_gb: f32,
+    #[serde(default)]
+    pub idle_seconds: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -450,6 +460,467 @@ impl ScriptLanguage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AutomationProfilePreset {
+    #[default]
+    Balanced,
+    Gaming,
+    Workstation,
+    StorageGuard,
+    Custom,
+}
+
+impl AutomationProfilePreset {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Balanced => "Equilibrado 24/7",
+            Self::Gaming => "Gaming & Baja Latencia",
+            Self::Workstation => "Workstation & Dev",
+            Self::StorageGuard => "Guardián de Disco",
+            Self::Custom => "Personalizado",
+        }
+    }
+
+    pub fn subtitle(&self) -> &'static str {
+        match self {
+            Self::Balanced => "RAM al 80%, Disco al 88% y mantenimiento en inactividad",
+            Self::Gaming => "Purga Standby agresiva, plan máximo rendimiento con GPU/CPU alta",
+            Self::Workstation => "Protege cachés activas; libera RAM crítica (88%) y limpia temporales",
+            Self::StorageGuard => "Vigilancia intensiva de capacidad C:, temporales, caché Update y DNS",
+            Self::Custom => "Reglas y umbrales ajustados manualmente a tu medida",
+        }
+    }
+
+    pub fn preset_rules(&self) -> Vec<AutomationRule> {
+        match self {
+            Self::Balanced | Self::Custom => vec![
+                AutomationRule {
+                    id: "rule-ram-auto".into(),
+                    name: "Auto-Liberador de Memoria RAM".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::RamUsageAbove,
+                    threshold: 80,
+                    action: AutomationActionKind::OptimizeRam,
+                    saved_script_id: None,
+                    cooldown_minutes: 5,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "rule-disk-cap".into(),
+                    name: "Limpiador por Capacidad de Disco C:".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::DiskCapacityAbove,
+                    threshold: 88,
+                    action: AutomationActionKind::CleanSystemStorage,
+                    saved_script_id: None,
+                    cooldown_minutes: 30,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "rule-standby-guard".into(),
+                    name: "Purga Silenciosa de Caché Standby".into(),
+                    enabled: false,
+                    trigger: AutomationTriggerKind::StandbyRamAboveMb,
+                    threshold: 4096,
+                    action: AutomationActionKind::PurgeStandbyOnly,
+                    saved_script_id: None,
+                    cooldown_minutes: 10,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "rule-idle-maint".into(),
+                    name: "Mantenimiento en Inactividad".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::SystemIdleMinutes,
+                    threshold: 15,
+                    action: AutomationActionKind::SmartMaintenanceCombo,
+                    saved_script_id: None,
+                    cooldown_minutes: 60,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "rule-cpu-tamer".into(),
+                    name: "Domador de Procesos en Segundo Plano".into(),
+                    enabled: false,
+                    trigger: AutomationTriggerKind::CpuUsageSustainedAbove,
+                    threshold: 90,
+                    action: AutomationActionKind::TrimBackgroundProcesses,
+                    saved_script_id: None,
+                    cooldown_minutes: 5,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+            ],
+            Self::Gaming => vec![
+                AutomationRule {
+                    id: "game-standby".into(),
+                    name: "Anti-Stutter: Purga Caché Standby".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::StandbyRamAboveMb,
+                    threshold: 2560,
+                    action: AutomationActionKind::PurgeStandbyOnly,
+                    saved_script_id: None,
+                    cooldown_minutes: 5,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "game-ram".into(),
+                    name: "Liberador Rápido de RAM en Juego".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::RamUsageAbove,
+                    threshold: 78,
+                    action: AutomationActionKind::OptimizeRam,
+                    saved_script_id: None,
+                    cooldown_minutes: 5,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "game-gpu-power".into(),
+                    name: "Turbo Energía al Detectar Carga GPU".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::GpuUsageAbove,
+                    threshold: 75,
+                    action: AutomationActionKind::ActivateHighPerfPower,
+                    saved_script_id: None,
+                    cooldown_minutes: 30,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "game-cpu-bg".into(),
+                    name: "Priorizar Primer Plano con CPU Alta".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::CpuUsageSustainedAbove,
+                    threshold: 85,
+                    action: AutomationActionKind::TrimBackgroundProcesses,
+                    saved_script_id: None,
+                    cooldown_minutes: 3,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "game-disk".into(),
+                    name: "Protección de Espacio Libre en Disco".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::DiskCapacityAbove,
+                    threshold: 90,
+                    action: AutomationActionKind::CleanSystemStorage,
+                    saved_script_id: None,
+                    cooldown_minutes: 60,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+            ],
+            Self::Workstation => vec![
+                AutomationRule {
+                    id: "ws-ram".into(),
+                    name: "Rescate de RAM en Umbral Crítico".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::RamUsageAbove,
+                    threshold: 88,
+                    action: AutomationActionKind::OptimizeRam,
+                    saved_script_id: None,
+                    cooldown_minutes: 10,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "ws-disk".into(),
+                    name: "Limpieza Automática de Temporales de Compilación/OS".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::DiskCapacityAbove,
+                    threshold: 85,
+                    action: AutomationActionKind::CleanSystemStorage,
+                    saved_script_id: None,
+                    cooldown_minutes: 30,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "ws-idle".into(),
+                    name: "Optimización Completa en Pausa de Trabajo".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::SystemIdleMinutes,
+                    threshold: 20,
+                    action: AutomationActionKind::SmartMaintenanceCombo,
+                    saved_script_id: None,
+                    cooldown_minutes: 60,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "ws-dns".into(),
+                    name: "Refresco Periódico de Caché DNS".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::PeriodicIntervalMinutes,
+                    threshold: 180,
+                    action: AutomationActionKind::FlushDnsAndSockets,
+                    saved_script_id: None,
+                    cooldown_minutes: 180,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+            ],
+            Self::StorageGuard => vec![
+                AutomationRule {
+                    id: "sg-disk-80".into(),
+                    name: "Limpieza Preventiva de Disco al 80%".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::DiskCapacityAbove,
+                    threshold: 80,
+                    action: AutomationActionKind::CleanSystemStorage,
+                    saved_script_id: None,
+                    cooldown_minutes: 30,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "sg-startup".into(),
+                    name: "Limpieza Inicial al Arrancar App".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::OnAppStartup,
+                    threshold: 1,
+                    action: AutomationActionKind::CleanSystemStorage,
+                    saved_script_id: None,
+                    cooldown_minutes: 60,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "sg-periodic".into(),
+                    name: "Mantenimiento Integral cada 2 Horas".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::PeriodicIntervalMinutes,
+                    threshold: 120,
+                    action: AutomationActionKind::SmartMaintenanceCombo,
+                    saved_script_id: None,
+                    cooldown_minutes: 120,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+                AutomationRule {
+                    id: "sg-ram".into(),
+                    name: "Liberar RAM al 82%".into(),
+                    enabled: true,
+                    trigger: AutomationTriggerKind::RamUsageAbove,
+                    threshold: 82,
+                    action: AutomationActionKind::OptimizeRam,
+                    saved_script_id: None,
+                    cooldown_minutes: 10,
+                    trigger_count: 0,
+                    last_triggered_display: None,
+                    last_result_summary: None,
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutomationTriggerKind {
+    RamUsageAbove,
+    DiskCapacityAbove,
+    StandbyRamAboveMb,
+    CpuUsageSustainedAbove,
+    GpuUsageAbove,
+    SystemIdleMinutes,
+    PeriodicIntervalMinutes,
+    OnAppStartup,
+}
+
+impl AutomationTriggerKind {
+    pub const ALL: [Self; 8] = [
+        Self::RamUsageAbove,
+        Self::DiskCapacityAbove,
+        Self::StandbyRamAboveMb,
+        Self::CpuUsageSustainedAbove,
+        Self::GpuUsageAbove,
+        Self::SystemIdleMinutes,
+        Self::PeriodicIntervalMinutes,
+        Self::OnAppStartup,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::RamUsageAbove => "Memoria RAM supera %",
+            Self::DiskCapacityAbove => "Capacidad Disco C: supera %",
+            Self::StandbyRamAboveMb => "Caché Standby RAM supera MB",
+            Self::CpuUsageSustainedAbove => "CPU sostenida (10s) supera %",
+            Self::GpuUsageAbove => "Uso de GPU supera %",
+            Self::SystemIdleMinutes => "PC inactiva durante minutos",
+            Self::PeriodicIntervalMinutes => "Intervalo periódico (minutos)",
+            Self::OnAppStartup => "Al iniciar aplicación / sesión",
+        }
+    }
+
+    pub fn unit(&self) -> &'static str {
+        match self {
+            Self::RamUsageAbove
+            | Self::DiskCapacityAbove
+            | Self::CpuUsageSustainedAbove
+            | Self::GpuUsageAbove => "%",
+            Self::StandbyRamAboveMb => "MB",
+            Self::SystemIdleMinutes | Self::PeriodicIntervalMinutes => "min",
+            Self::OnAppStartup => "auto",
+        }
+    }
+
+    pub fn default_threshold(&self) -> u32 {
+        match self {
+            Self::RamUsageAbove => 80,
+            Self::DiskCapacityAbove => 85,
+            Self::StandbyRamAboveMb => 3072,
+            Self::CpuUsageSustainedAbove => 88,
+            Self::GpuUsageAbove => 80,
+            Self::SystemIdleMinutes => 15,
+            Self::PeriodicIntervalMinutes => 60,
+            Self::OnAppStartup => 1,
+        }
+    }
+
+    pub fn step_bounds(&self) -> (u32, u32, u32) {
+        match self {
+            Self::RamUsageAbove => (40, 98, 5),
+            Self::DiskCapacityAbove => (50, 99, 5),
+            Self::StandbyRamAboveMb => (512, 32768, 512),
+            Self::CpuUsageSustainedAbove => (50, 99, 5),
+            Self::GpuUsageAbove => (40, 99, 5),
+            Self::SystemIdleMinutes => (1, 180, 5),
+            Self::PeriodicIntervalMinutes => (5, 720, 15),
+            Self::OnAppStartup => (1, 1, 1),
+        }
+    }
+
+    pub fn format_condition(&self, threshold: u32) -> String {
+        match self {
+            Self::RamUsageAbove => format!("Cuando la RAM llegue a ≥ {threshold}%"),
+            Self::DiskCapacityAbove => format!("Cuando el Disco C: llegue a ≥ {threshold}% de capacidad"),
+            Self::StandbyRamAboveMb => format!("Cuando la caché Standby supere ≥ {threshold} MB"),
+            Self::CpuUsageSustainedAbove => format!("Cuando la CPU supere ≥ {threshold}% por 10s"),
+            Self::GpuUsageAbove => format!("Cuando la GPU supere ≥ {threshold}%"),
+            Self::SystemIdleMinutes => format!("Cuando el PC lleve ≥ {threshold} min inactivo"),
+            Self::PeriodicIntervalMinutes => format!("Ejecutar automáticamente cada {threshold} min"),
+            Self::OnAppStartup => "Al iniciar WinInstallOptimizer / Windows".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutomationActionKind {
+    OptimizeRam,
+    PurgeStandbyOnly,
+    CleanSystemStorage,
+    FlushDnsAndSockets,
+    ActivateHighPerfPower,
+    TrimBackgroundProcesses,
+    SmartMaintenanceCombo,
+    RunSavedScript,
+}
+
+impl AutomationActionKind {
+    pub const ALL: [Self; 8] = [
+        Self::OptimizeRam,
+        Self::PurgeStandbyOnly,
+        Self::CleanSystemStorage,
+        Self::TrimBackgroundProcesses,
+        Self::ActivateHighPerfPower,
+        Self::FlushDnsAndSockets,
+        Self::SmartMaintenanceCombo,
+        Self::RunSavedScript,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::OptimizeRam => "Liberar Memoria RAM (Working Set + Standby)",
+            Self::PurgeStandbyOnly => "Purgar solo Caché Standby de RAM",
+            Self::CleanSystemStorage => "Limpiador Profundo de Archivos y Temporales",
+            Self::FlushDnsAndSockets => "Limpiar Caché DNS y Red Local",
+            Self::ActivateHighPerfPower => "Activar Plan de Energía Máximo Rendimiento",
+            Self::TrimBackgroundProcesses => "Domar Procesos Pesados en Segundo Plano",
+            Self::SmartMaintenanceCombo => "Combo Mantenimiento Total (RAM + Disco + DNS)",
+            Self::RunSavedScript => "Ejecutar Script Guardado (IA)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomationRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub trigger: AutomationTriggerKind,
+    pub threshold: u32,
+    pub action: AutomationActionKind,
+    #[serde(default)]
+    pub saved_script_id: Option<String>,
+    pub cooldown_minutes: u32,
+    #[serde(default)]
+    pub trigger_count: u64,
+    #[serde(default)]
+    pub last_triggered_display: Option<String>,
+    #[serde(default)]
+    pub last_result_summary: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomationEventLog {
+    pub timestamp: String,
+    pub rule_name: String,
+    pub trigger_detail: String,
+    pub action_summary: String,
+    pub success: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutomationSettings {
+    pub engine_enabled: bool,
+    pub notify_on_trigger: bool,
+    pub run_on_windows_startup: bool,
+    pub pause_disk_clean_on_high_gpu: bool,
+    pub active_profile: AutomationProfilePreset,
+    pub rules: Vec<AutomationRule>,
+    #[serde(default)]
+    pub history: Vec<AutomationEventLog>,
+}
+
+impl Default for AutomationSettings {
+    fn default() -> Self {
+        let profile = AutomationProfilePreset::Balanced;
+        Self {
+            engine_enabled: true,
+            notify_on_trigger: true,
+            run_on_windows_startup: false,
+            pause_disk_clean_on_high_gpu: true,
+            active_profile: profile,
+            rules: profile.preset_rules(),
+            history: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedScript {
     pub id: String,
@@ -473,6 +944,8 @@ pub struct AppConfig {
     pub ai: AiSettings,
     #[serde(default)]
     pub saved_scripts: Vec<SavedScript>,
+    #[serde(default)]
+    pub automation: AutomationSettings,
 }
 
 impl AppConfig {
@@ -508,5 +981,166 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(Self::config_path(), json);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DiskCleanerSubTab {
+    #[default]
+    QuickJunk,
+    LargeFiles,
+    Duplicates,
+    SystemTools,
+}
+
+impl DiskCleanerSubTab {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::QuickJunk => "Temporales y Caché",
+            Self::LargeFiles => "Archivos Grandes",
+            Self::Duplicates => "Archivos Duplicados",
+            Self::SystemTools => "Herramientas de Espacio",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveVolumeInfo {
+    pub root: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+    pub used_percent: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JunkCategoryId {
+    UserTemp,
+    WindowsTemp,
+    WindowsUpdateCache,
+    DirectXShaderCache,
+    CrashReportsWer,
+    BrowserCaches,
+    ThumbnailsAndInetCache,
+    AgedPrefetchAndLogs,
+    RecycleBin,
+}
+
+impl JunkCategoryId {
+    pub const ALL: [Self; 9] = [
+        Self::UserTemp,
+        Self::WindowsTemp,
+        Self::WindowsUpdateCache,
+        Self::BrowserCaches,
+        Self::DirectXShaderCache,
+        Self::CrashReportsWer,
+        Self::ThumbnailsAndInetCache,
+        Self::AgedPrefetchAndLogs,
+        Self::RecycleBin,
+    ];
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::UserTemp => "Temporales del Usuario (%TEMP%)",
+            Self::WindowsTemp => "Temporales del Sistema (Windows\\Temp)",
+            Self::WindowsUpdateCache => "Caché de Windows Update (SoftwareDistribution)",
+            Self::DirectXShaderCache => "Caché de Sombreadores GPU y DirectX",
+            Self::CrashReportsWer => "Informes de Errores y Volcados (WER / CrashDumps)",
+            Self::BrowserCaches => "Caché de Navegadores (Edge, Chrome, Brave - sin sesiones)",
+            Self::ThumbnailsAndInetCache => "Caché Web Local e INetCache",
+            Self::AgedPrefetchAndLogs => "Prefetch Antiguo (>14 días) y Logs CBS/DISM",
+            Self::RecycleBin => "Papelera de Reciclaje de Windows",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::UserTemp => "Archivos residuales de instaladores y aplicaciones de usuario (>10 min)",
+            Self::WindowsTemp => "Archivos temporales generados por servicios en segundo plano de Windows",
+            Self::WindowsUpdateCache => "Paquetes de actualización ya descargados en SoftwareDistribution\\Download",
+            Self::DirectXShaderCache => "Cachés gráficas regenerables (D3DSCache, NVIDIA/AMD DXCache)",
+            Self::CrashReportsWer => "Reportes de diagnóstico y volcados de memoria de fallos pasados",
+            Self::BrowserCaches => "Solo caché multimedia y Code Cache; conserva tus cuentas, cookies e historial",
+            Self::ThumbnailsAndInetCache => "Archivos temporales de red y miniaturas desbloqueadas",
+            Self::AgedPrefetchAndLogs => "Registros antiguos de mantenimiento y trazas obsoletas",
+            Self::RecycleBin => "Elementos eliminados pendientes de vaciar en todas las unidades",
+        }
+    }
+
+    pub fn default_selected(&self) -> bool {
+        !matches!(self, Self::RecycleBin)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JunkCategoryItem {
+    pub id: JunkCategoryId,
+    pub selected: bool,
+    pub scanned: bool,
+    pub file_count: usize,
+    pub size_bytes: u64,
+}
+
+impl JunkCategoryItem {
+    pub fn default_list() -> Vec<Self> {
+        JunkCategoryId::ALL
+            .into_iter()
+            .map(|id| Self {
+                id,
+                selected: id.default_selected(),
+                scanned: false,
+                file_count: 0,
+                size_bytes: 0,
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LargeFileEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub modified_display: String,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DuplicateFileItem {
+    pub path: PathBuf,
+    pub modified_display: String,
+    pub is_original: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DuplicateGroup {
+    pub hash_hex: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub items: Vec<DuplicateFileItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FolderHotspot {
+    pub label: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }

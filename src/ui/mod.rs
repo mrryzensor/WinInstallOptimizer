@@ -1,7 +1,9 @@
 pub mod advanced_optimizer_view;
 pub mod app;
+pub mod automation_view;
 pub mod charts;
 pub mod desktop_widget;
+pub mod disk_cleaner_view;
 pub mod installer_view;
 pub mod optimizer_view;
 pub mod scripts_view;
