@@ -63,6 +63,10 @@ pub enum AppIcon {
     Wrench,
     Workflow,
     AppLogo,
+    Download,
+    Upload,
+    FolderSync,
+    Link2,
 }
 
 impl IconNamed for AppIcon {
@@ -98,6 +102,10 @@ impl IconNamed for AppIcon {
             Self::Wrench => "icons/custom-wrench.svg".into(),
             Self::Workflow => "icons/custom-workflow.svg".into(),
             Self::AppLogo => "icons/custom-app-logo.svg".into(),
+            Self::Download => "icons/custom-download.svg".into(),
+            Self::Upload => "icons/custom-upload.svg".into(),
+            Self::FolderSync => "icons/custom-folder-sync.svg".into(),
+            Self::Link2 => "icons/custom-link2.svg".into(),
         }
     }
 }
@@ -234,5 +242,21 @@ const CUSTOM_ICONS: &[(&str, &str)] = &[
     (
         "icons/custom-app-logo.svg",
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="19" height="19" rx="5.5"/><path d="M13.2 6.2 8.2 12.6h4.1l-1.5 5.2 5-6.4h-4.1z"/></svg>"#,
+    ),
+    (
+        "icons/custom-download.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>"#,
+    ),
+    (
+        "icons/custom-upload.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>"#,
+    ),
+    (
+        "icons/custom-folder-sync.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v.5"/><path d="M12 10v4h4"/><path d="m12 14 1.535-1.605a5 5 0 0 1 8 1.5"/><path d="M22 22v-4h-4"/><path d="m22 18-1.535 1.605a5 5 0 0 1-8-1.5"/></svg>"#,
+    ),
+    (
+        "icons/custom-link2.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" x2="16" y1="12" y2="12"/></svg>"#,
     ),
 ];

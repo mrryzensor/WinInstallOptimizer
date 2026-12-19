@@ -1,14 +1,15 @@
 use crate::ai::{self, AiStreamEvent};
 use crate::automation::{self, AutomationCompletion, AutomationRuntime};
 use crate::disk_cleaner::{self, DiskCleanerEvent};
+use crate::drivers::{self, DriverEvent};
 use crate::icons::AppIcon;
 use crate::installer::{self, InstallerEvent, QueueControl, ScanEvent};
 use crate::models::{
     ActiveTab, AppConfig, AutomationActionKind, AutomationEventLog, AutomationProfilePreset,
-    AutomationRule, AutomationTriggerKind, DiskCleanerSubTab, DriveVolumeInfo, DuplicateGroup,
-    FolderHotspot, InstallerItem, InstallerStatus, JunkCategoryItem, LargeFileEntry,
-    OptimizationAction, RamCleanResult, SavedScript, ScriptLanguage, SystemSnapshot,
-    SystemTelemetry, format_bytes_human,
+    AutomationRule, AutomationTriggerKind, DiskCleanerSubTab, DriverItemInfo, DriveVolumeInfo,
+    DuplicateGroup, FolderHotspot, InstallerItem, InstallerStatus, JunkCategoryItem,
+    LargeFileEntry, OptimizationAction, RamCleanResult, SavedScript, ScriptLanguage,
+    SystemSnapshot, SystemTelemetry, UserFolderInfo, WindowsUserProfile, format_bytes_human,
 };
 use crate::optimizer;
 use crate::scripts::{self, ScriptRunEvent};
@@ -19,10 +20,13 @@ use crate::ui::desktop_widget::{
     DesktopWidgetView, WidgetBridge, WidgetCommand, compute_widget_size,
 };
 use crate::ui::disk_cleaner_view::render_disk_cleaner_view;
+use crate::ui::drivers_view::render_drivers_view;
 use crate::ui::installer_view::render_installer_view;
 use crate::ui::optimizer_view::render_metrics_and_ram_view;
 use crate::ui::scripts_view::render_script_generator_view;
 use crate::ui::settings_view::render_settings_view;
+use crate::ui::user_files_view::render_user_files_view;
+use crate::user_files::{self, UserFilesEvent};
 use crate::ui::widgets_view::render_widgets_view;
 use crate::ui::{
     Palette, apply_futuristic_theme, cyber_btn_emerald, cyber_btn_glass, cyber_btn_primary,
@@ -130,6 +134,25 @@ pub struct WinOptApp {
     pub disk_large_scroll: ScrollHandle,
     pub disk_dup_scroll: ScrollHandle,
     pub disk_initial_scanned: bool,
+    pub installed_drivers: Vec<DriverItemInfo>,
+    pub drivers_is_busy: bool,
+    pub drivers_status_msg: Option<String>,
+    pub drivers_logs: Vec<String>,
+    pub drivers_tx: mpsc::Sender<DriverEvent>,
+    pub drivers_rx: Receiver<DriverEvent>,
+    pub drivers_list_scroll: ScrollHandle,
+    pub drivers_search_input: Entity<InputState>,
+    pub drivers_initial_scanned: bool,
+    pub windows_users: Vec<WindowsUserProfile>,
+    pub user_folders: Vec<UserFolderInfo>,
+    pub user_files_is_busy: bool,
+    pub user_files_status_msg: Option<String>,
+    pub user_files_tx: mpsc::Sender<UserFilesEvent>,
+    pub user_files_rx: Receiver<UserFilesEvent>,
+    pub user_files_scroll: ScrollHandle,
+    pub user_files_initial_scanned: bool,
+    pub sidebar_nav_scroll: ScrollHandle,
+    pub sidebar_dragging_scroll: bool,
     focus_requested: Arc<AtomicBool>,
 }
 
@@ -173,6 +196,11 @@ impl WinOptApp {
         });
         let (automation_tx, automation_rx) = mpsc::channel();
         let (disk_tx, disk_rx) = mpsc::channel();
+        let (drivers_tx, drivers_rx) = mpsc::channel();
+        let (user_files_tx, user_files_rx) = mpsc::channel();
+        let drivers_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filtrar driver o proveedor...")
+        });
         let disk_volumes = disk_cleaner::list_drive_volumes();
         let default_disk_root = disk_volumes
             .first()
@@ -314,6 +342,25 @@ impl WinOptApp {
             disk_large_scroll: ScrollHandle::new(),
             disk_dup_scroll: ScrollHandle::new(),
             disk_initial_scanned: false,
+            installed_drivers: Vec::new(),
+            drivers_is_busy: false,
+            drivers_status_msg: None,
+            drivers_logs: Vec::new(),
+            drivers_tx,
+            drivers_rx,
+            drivers_list_scroll: ScrollHandle::new(),
+            drivers_search_input,
+            drivers_initial_scanned: false,
+            windows_users: Vec::new(),
+            user_folders: Vec::new(),
+            user_files_is_busy: false,
+            user_files_status_msg: None,
+            user_files_tx,
+            user_files_rx,
+            user_files_scroll: ScrollHandle::new(),
+            user_files_initial_scanned: false,
+            sidebar_nav_scroll: ScrollHandle::new(),
+            sidebar_dragging_scroll: false,
             focus_requested,
         };
 
@@ -737,6 +784,100 @@ impl WinOptApp {
                         }
                     }
 
+                    // Drain Driver Backup & Restore background events
+                    while let Ok(dev) = this.drivers_rx.try_recv() {
+                        should_notify = true;
+                        match dev {
+                            DriverEvent::Progress(msg) => {
+                                this.drivers_status_msg = Some(msg);
+                            }
+                            DriverEvent::Log(line) => {
+                                this.drivers_logs.push(line);
+                                if this.drivers_logs.len() > 200 {
+                                    this.drivers_logs.remove(0);
+                                }
+                            }
+                            DriverEvent::InstalledLoaded(list) => {
+                                this.drivers_is_busy = false;
+                                let cnt = list.len();
+                                this.installed_drivers = list;
+                                this.drivers_status_msg = Some(format!(
+                                    "{cnt} controladores de terceros detectados"
+                                ));
+                            }
+                            DriverEvent::BackupDone(rec) => {
+                                this.drivers_is_busy = false;
+                                let msg = format!(
+                                    "Respaldo completado: {} drivers ({}) en {}",
+                                    rec.driver_count,
+                                    format_bytes_human(rec.total_size_bytes),
+                                    rec.label
+                                );
+                                this.config.drivers.history.insert(0, rec);
+                                this.config.save();
+                                this.drivers_status_msg = Some(msg.clone());
+                                auto_toasts.push((true, msg));
+                            }
+                            DriverEvent::RestoreDone { summary, .. } => {
+                                this.drivers_is_busy = false;
+                                this.drivers_status_msg = Some(summary.clone());
+                                auto_toasts.push((true, summary));
+                            }
+                            DriverEvent::Error(err) => {
+                                this.drivers_is_busy = false;
+                                this.drivers_status_msg = Some(err.clone());
+                                auto_toasts.push((false, err));
+                            }
+                        }
+                    }
+
+                    // Drain User Files Backup / Move & Link background events
+                    while let Ok(ev) = this.user_files_rx.try_recv() {
+                        should_notify = true;
+                        match ev {
+                            UserFilesEvent::Progress(msg) => {
+                                this.user_files_status_msg = Some(msg);
+                            }
+                            UserFilesEvent::Log(line) => {
+                                this.user_files_status_msg = Some(line);
+                            }
+                            UserFilesEvent::FoldersScanned { users, folders } => {
+                                this.user_files_is_busy = false;
+                                let u_cnt = users.len();
+                                let f_cnt = folders.len();
+                                this.windows_users = users;
+                                this.user_folders = folders;
+                                this.user_files_status_msg = Some(format!(
+                                    "{u_cnt} usuarios · {f_cnt} carpetas escaneadas"
+                                ));
+                            }
+                            UserFilesEvent::ActionFinished {
+                                history_entries,
+                                summary,
+                            } => {
+                                this.user_files_is_busy = false;
+                                for entry in history_entries.into_iter().rev() {
+                                    this.config.user_files.history.insert(0, entry);
+                                }
+                                if this.config.user_files.history.len() > 60 {
+                                    this.config.user_files.history.truncate(60);
+                                }
+                                this.config.save();
+                                this.user_files_status_msg = Some(summary.clone());
+                                auto_toasts.push((true, summary));
+                                // Refresh folder links/sizes automatically after move/restore
+                                user_files::start_scan_all_users_and_folders(
+                                    this.user_files_tx.clone(),
+                                );
+                            }
+                            UserFilesEvent::Error(err) => {
+                                this.user_files_is_busy = false;
+                                this.user_files_status_msg = Some(err.clone());
+                                auto_toasts.push((false, err));
+                            }
+                        }
+                    }
+
                     if should_notify {
                         cx.notify();
                     }
@@ -786,6 +927,24 @@ impl WinOptApp {
         self.config.sidebar_collapsed = !self.config.sidebar_collapsed;
         self.config.save();
         cx.notify();
+    }
+
+    pub fn scroll_sidebar_to_pointer_y(&mut self, pointer_y: f32) {
+        let bounds = self.sidebar_nav_scroll.bounds();
+        let top_y = f32::from(bounds.origin.y);
+        let view_h = f32::from(bounds.size.height).max(1.0);
+        let max_h = f32::from(self.sidebar_nav_scroll.max_offset().height);
+        if max_h <= 0.5 {
+            return;
+        }
+        let total_h = (view_h + max_h).max(1.0);
+        let thumb_ratio = (view_h / total_h).clamp(0.15, 1.0);
+        let thumb_h = (view_h * thumb_ratio).max(24.0).min(view_h);
+        let usable = (view_h - thumb_h).max(1.0);
+        let rel = (pointer_y - top_y - thumb_h * 0.5).clamp(0.0, usable);
+        let target_y = (rel / usable) * max_h;
+        self.sidebar_nav_scroll
+            .set_offset(gpui::point(px(0.0), px(-target_y)));
     }
 
     pub fn apply_automation_profile(
@@ -1170,6 +1329,305 @@ impl WinOptApp {
         self.disk_is_busy = true;
         self.disk_status_msg = Some("Ejecutando herramienta de optimización de espacio...".into());
         disk_cleaner::run_system_space_tool(tool_id, self.disk_tx.clone());
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Driver Backup & Restore Handlers
+    // -----------------------------------------------------------------------
+
+    pub fn open_drivers_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = ActiveTab::DriverBackup;
+        if !self.drivers_initial_scanned {
+            self.drivers_initial_scanned = true;
+            self.scan_installed_drivers(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn scan_installed_drivers(&mut self, cx: &mut Context<Self>) {
+        if self.drivers_is_busy {
+            return;
+        }
+        self.drivers_is_busy = true;
+        self.drivers_status_msg = Some("Escaneando controladores instalados...".into());
+        drivers::start_list_installed_drivers(self.drivers_tx.clone());
+        cx.notify();
+    }
+
+    pub fn pick_driver_backup_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { win32::pick_folders_native("WinInstallOptimizer") })
+                .await;
+            if let Some(first) = picked.into_iter().next() {
+                let _ = this.update(cx, |this, cx| {
+                    this.config.drivers.selected_backup_dir = Some(first.clone());
+                    this.config.save();
+                    this.drivers_status_msg = Some(format!(
+                        "Carpeta activa: {}",
+                        first.display()
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_driver_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drivers_is_busy {
+            return;
+        }
+        let dest = self
+            .config
+            .drivers
+            .selected_backup_dir
+            .clone()
+            .unwrap_or_else(drivers::default_driver_backup_root);
+        self.config.drivers.selected_backup_dir = Some(dest.clone());
+        self.config.save();
+
+        self.drivers_is_busy = true;
+        self.drivers_status_msg = Some("Iniciando respaldo completo de drivers...".into());
+        window.push_notification(
+            Notification::info("Exportando controladores con PnPUtil..."),
+            cx,
+        );
+        drivers::start_backup_drivers(
+            dest,
+            self.installed_drivers.clone(),
+            self.drivers_tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub fn start_driver_restore_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self
+            .config
+            .drivers
+            .selected_backup_dir
+            .clone()
+            .or_else(|| {
+                self.config
+                    .drivers
+                    .history
+                    .first()
+                    .map(|r| r.backup_dir.clone())
+            })
+            .unwrap_or_else(drivers::default_driver_backup_root);
+        self.start_driver_restore_dir(dir, window, cx);
+    }
+
+    pub fn start_driver_restore_dir(
+        &mut self,
+        backup_dir: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drivers_is_busy {
+            return;
+        }
+        self.drivers_is_busy = true;
+        self.drivers_status_msg = Some(format!(
+            "Reinstalando controladores desde {}...",
+            backup_dir.display()
+        ));
+        window.push_notification(
+            Notification::info("Reinstalando paquetes .inf automáticamente..."),
+            cx,
+        );
+        drivers::start_restore_drivers(backup_dir, self.drivers_tx.clone());
+        cx.notify();
+    }
+
+    pub fn import_driver_backup_to_history(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { win32::pick_folders_native("WinInstallOptimizer") })
+                .await;
+            if let Some(dir) = picked.into_iter().next() {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { drivers::inspect_existing_backup_dir(&dir) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(rec) => {
+                            this.config.drivers.selected_backup_dir =
+                                Some(rec.backup_dir.clone());
+                            this.drivers_status_msg = Some(format!(
+                                "Importado al historial: {} ({} drivers)",
+                                rec.label, rec.driver_count
+                            ));
+                            this.config.drivers.history.insert(0, rec);
+                            this.config.save();
+                        }
+                        Err(e) => {
+                            this.drivers_status_msg = Some(e);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn remove_driver_history_entry(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.config.drivers.history.retain(|r| r.id != id);
+        self.config.save();
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // User Files Backup / Move & Link Handlers (All Windows Users)
+    // -----------------------------------------------------------------------
+
+    pub fn open_user_files_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = ActiveTab::UserFiles;
+        if !self.user_files_initial_scanned {
+            self.user_files_initial_scanned = true;
+            self.scan_user_folders(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn scan_user_folders(&mut self, cx: &mut Context<Self>) {
+        if self.user_files_is_busy {
+            return;
+        }
+        self.user_files_is_busy = true;
+        self.user_files_status_msg = Some("Escaneando todos los usuarios de Windows...".into());
+        user_files::start_scan_all_users_and_folders(self.user_files_tx.clone());
+        cx.notify();
+    }
+
+    pub fn toggle_windows_user_selection(&mut self, user_idx: usize, cx: &mut Context<Self>) {
+        if let Some(u) = self.windows_users.get_mut(user_idx) {
+            u.selected = !u.selected;
+        }
+        cx.notify();
+    }
+
+    pub fn pick_user_files_dest(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { win32::pick_folders_native("WinInstallOptimizer") })
+                .await;
+            if let Some(first) = picked.into_iter().next() {
+                let _ = this.update(cx, |this, cx| {
+                    this.config.user_files.destination_root = Some(first.clone());
+                    this.config.save();
+                    this.user_files_status_msg =
+                        Some(format!("Destino seleccionado: {}", first.display()));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn selected_folders_for_active_users(&self) -> Vec<UserFolderInfo> {
+        let active_users: std::collections::HashSet<String> = self
+            .windows_users
+            .iter()
+            .filter(|u| u.selected)
+            .map(|u| u.username.to_lowercase())
+            .collect();
+        self.user_folders
+            .iter()
+            .filter(|f| f.selected && active_users.contains(&f.username.to_lowercase()))
+            .cloned()
+            .collect()
+    }
+
+    pub fn start_user_files_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.user_files_is_busy {
+            return;
+        }
+        let Some(dest) = self.config.user_files.destination_root.clone() else {
+            window.push_notification(
+                Notification::warning("Primero elige una carpeta destino para el respaldo."),
+                cx,
+            );
+            return;
+        };
+        let selected = self.selected_folders_for_active_users();
+        if selected.is_empty() {
+            window.push_notification(
+                Notification::warning("Selecciona al menos un usuario y una carpeta."),
+                cx,
+            );
+            return;
+        }
+        self.user_files_is_busy = true;
+        self.user_files_status_msg = Some("Copiando carpetas seleccionadas...".into());
+        user_files::start_backup_user_folders(selected, dest, self.user_files_tx.clone());
+        cx.notify();
+    }
+
+    pub fn start_user_files_move_and_link(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.user_files_is_busy {
+            return;
+        }
+        let Some(dest) = self.config.user_files.destination_root.clone() else {
+            window.push_notification(
+                Notification::warning("Primero elige una carpeta destino para mover y vincular."),
+                cx,
+            );
+            return;
+        };
+        let selected = self.selected_folders_for_active_users();
+        if selected.is_empty() {
+            window.push_notification(
+                Notification::warning("Selecciona al menos un usuario y una carpeta."),
+                cx,
+            );
+            return;
+        }
+        self.user_files_is_busy = true;
+        self.user_files_status_msg = Some("Moviendo y vinculando carpetas seleccionadas...".into());
+        user_files::start_move_and_link_user_folders(
+            selected,
+            dest,
+            self.config.user_files.create_junction_on_move,
+            self.user_files_tx.clone(),
+        );
+        cx.notify();
+    }
+
+    pub fn restore_user_folder(
+        &mut self,
+        folder: UserFolderInfo,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.user_files_is_busy {
+            return;
+        }
+        self.user_files_is_busy = true;
+        self.user_files_status_msg = Some(format!(
+            "Restaurando {} / {} al perfil original...",
+            folder.username, folder.label
+        ));
+        user_files::start_restore_user_folder(folder, self.user_files_tx.clone());
         cx.notify();
     }
 
@@ -2148,6 +2606,25 @@ impl Render for WinOptApp {
             .size_full()
             .bg(pal.bg)
             .text_color(pal.text)
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if this.sidebar_dragging_scroll {
+                    if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                        this.scroll_sidebar_to_pointer_y(f32::from(ev.position.y));
+                        cx.notify();
+                    } else {
+                        this.sidebar_dragging_scroll = false;
+                    }
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.sidebar_dragging_scroll {
+                        this.sidebar_dragging_scroll = false;
+                        cx.notify();
+                    }
+                }),
+            )
             // Custom TitleBar with Sidebar Toggle & Futuristic Pills
             .child(
                 TitleBar::new().child(
@@ -2263,17 +2740,39 @@ impl Render for WinOptApp {
                             .bg(pal.surface)
                             .border_r_1()
                             .border_color(pal.border)
-                            // Top: Navigation Cards
-                            .child(
+                            // Top: Navigation Cards with visible vertical scrollbar
+                            .child({
+                                let max_h = f32::from(self.sidebar_nav_scroll.max_offset().height);
+                                let cur_y = (-f32::from(self.sidebar_nav_scroll.offset().y))
+                                    .clamp(0.0, max_h.max(0.0));
+                                let view_h = f32::from(self.sidebar_nav_scroll.bounds().size.height)
+                                    .max(1.0);
+                                let total_h = (view_h + max_h).max(1.0);
+                                let thumb_ratio = (view_h / total_h).clamp(0.15, 1.0);
+                                let thumb_h = (view_h * thumb_ratio).max(24.0).min(view_h);
+                                let scroll_frac = if max_h > 0.5 { cur_y / max_h } else { 0.0 };
+                                let thumb_top = (scroll_frac * (view_h - thumb_h).max(0.0)).max(0.0);
+
                                 div()
-                                    .id("sidebar-nav-scroll")
                                     .flex()
-                                    .flex_col()
+                                    .flex_row()
                                     .flex_1()
                                     .min_h_0()
-                                    .overflow_y_scroll()
+                                    .min_w_0()
                                     .gap_1()
-                                    .when(!effective_collapsed, |d| {
+                                    .child(
+                                        div()
+                                            .id("sidebar-nav-scroll")
+                                            .track_scroll(&self.sidebar_nav_scroll)
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .min_w_0()
+                                            .overflow_y_scroll()
+                                            .gap_1()
+                                            .pr_0p5()
+                                            .when(!effective_collapsed, |d| {
                                         d.child(
                                             div()
                                                 .px_2()
@@ -2323,6 +2822,32 @@ impl Render for WinOptApp {
                                         pal,
                                         cx.listener(|this, _, _, cx| {
                                             this.open_disk_cleaner_tab(cx);
+                                        }),
+                                    ))
+                                    .child(nav_card(
+                                        "nav-drivers",
+                                        "Drivers Backup",
+                                        "Respaldo y reinstalar",
+                                        AppIcon::Cpu,
+                                        pal.accent_cpu,
+                                        self.active_tab == ActiveTab::DriverBackup,
+                                        effective_collapsed,
+                                        pal,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_drivers_tab(cx);
+                                        }),
+                                    ))
+                                    .child(nav_card(
+                                        "nav-users",
+                                        "Archivos Usuario",
+                                        "Respaldo y vincular",
+                                        AppIcon::FolderSync,
+                                        pal.accent_gpu,
+                                        self.active_tab == ActiveTab::UserFiles,
+                                        effective_collapsed,
+                                        pal,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_user_files_tab(cx);
                                         }),
                                     ))
                                     .child(nav_card(
@@ -2395,7 +2920,47 @@ impl Render for WinOptApp {
                                             cx.notify();
                                         }),
                                     )),
-                            )
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sidebar-scrollbar-track")
+                                            .w(px(9.0))
+                                            .flex_shrink_0()
+                                            .h_full()
+                                            .flex()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .rounded_full()
+                                            .bg(pal.border.opacity(0.32))
+                                            .hover(|s| s.bg(pal.border.opacity(0.55)))
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    this.sidebar_dragging_scroll = true;
+                                                    this.scroll_sidebar_to_pointer_y(f32::from(
+                                                        ev.position.y,
+                                                    ));
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .relative()
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(1.5))
+                                                    .right(px(1.5))
+                                                    .top(px(thumb_top))
+                                                    .h(px(thumb_h))
+                                                    .rounded_full()
+                                                    .bg(if self.sidebar_dragging_scroll {
+                                                        pal.accent_cpu
+                                                    } else {
+                                                        pal.accent_cpu.opacity(0.82)
+                                                    }),
+                                            ),
+                                    )
+                            })
                             // Bottom: Hardware Profile + System Status + Collapse Button
                             .child(
                                 div()
@@ -2497,6 +3062,12 @@ impl Render for WinOptApp {
                                         render_disk_cleaner_view(self, window, cx)
                                             .into_any_element()
                                     }
+                                    ActiveTab::DriverBackup => {
+                                        render_drivers_view(self, window, cx).into_any_element()
+                                    }
+                                    ActiveTab::UserFiles => {
+                                        render_user_files_view(self, window, cx).into_any_element()
+                                    }
                                     ActiveTab::AdvancedOptimizer => {
                                         render_advanced_optimizer_view(self, window, cx)
                                             .into_any_element()
@@ -2575,10 +3146,11 @@ fn nav_card(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .w_full()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap_2p5()
-        .w_full()
         .px_2p5()
         .py_2()
         .rounded(px(10.0))

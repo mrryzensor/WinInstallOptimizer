@@ -9,6 +9,8 @@ pub enum ActiveTab {
     Installer,
     MetricsAndRam,
     DiskCleaner,
+    DriverBackup,
+    UserFiles,
     AdvancedOptimizer,
     Automation,
     ScriptGenerator,
@@ -946,6 +948,10 @@ pub struct AppConfig {
     pub saved_scripts: Vec<SavedScript>,
     #[serde(default)]
     pub automation: AutomationSettings,
+    #[serde(default)]
+    pub drivers: DriverSettings,
+    #[serde(default)]
+    pub user_files: UserFilesSettings,
 }
 
 impl AppConfig {
@@ -1142,5 +1148,112 @@ pub fn format_bytes_human(bytes: u64) -> String {
         format!("{:.0} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driver Backup & Restore Models
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DriverItemInfo {
+    pub published_name: String,
+    pub original_name: String,
+    pub provider: String,
+    pub class_name: String,
+    pub version: String,
+    pub date: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DriverBackupRecord {
+    pub id: String,
+    pub timestamp: String,
+    pub backup_dir: PathBuf,
+    pub driver_count: usize,
+    pub total_size_bytes: u64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub drivers: Vec<DriverItemInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DriverSettings {
+    #[serde(default)]
+    pub selected_backup_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub history: Vec<DriverBackupRecord>,
+}
+
+// ---------------------------------------------------------------------------
+// User Files Backup / Move & Link Models
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct WindowsUserProfile {
+    pub username: String,
+    pub profile_path: PathBuf,
+    pub is_current_user: bool,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct UserFolderInfo {
+    pub username: String,
+    pub is_current_user: bool,
+    pub name: String,
+    pub label: String,
+    pub current_path: PathBuf,
+    pub original_path: PathBuf,
+    pub is_known_shell: bool,
+    pub reg_value: Option<String>,
+    pub is_junction: bool,
+    pub junction_target: Option<PathBuf>,
+    pub size_bytes: u64,
+    pub file_count: usize,
+    pub selected: bool,
+}
+
+impl UserFolderInfo {
+    pub fn is_redirected(&self) -> bool {
+        let cur = self.current_path.to_string_lossy().to_lowercase();
+        let orig = self.original_path.to_string_lossy().to_lowercase();
+        self.is_junction || cur != orig
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserFilesHistoryEntry {
+    pub timestamp: String,
+    pub action: String,
+    pub folder_name: String,
+    pub source_path: String,
+    pub target_path: String,
+    pub success: bool,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserFilesSettings {
+    #[serde(default)]
+    pub destination_root: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub create_junction_on_move: bool,
+    #[serde(default)]
+    pub history: Vec<UserFilesHistoryEntry>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UserFilesSettings {
+    fn default() -> Self {
+        Self {
+            destination_root: None,
+            create_junction_on_move: true,
+            history: Vec::new(),
+        }
     }
 }

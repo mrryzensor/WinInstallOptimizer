@@ -3,6 +3,7 @@
 mod ai;
 mod automation;
 mod disk_cleaner;
+mod drivers;
 mod icons;
 mod installer;
 mod metrics;
@@ -10,6 +11,7 @@ mod models;
 mod optimizer;
 mod scripts;
 mod ui;
+mod user_files;
 mod win32;
 
 use crate::icons::AppAssets;
